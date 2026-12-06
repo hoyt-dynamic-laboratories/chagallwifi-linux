@@ -1,0 +1,37 @@
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 0bea77b..5dac4c6 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -841,7 +841,8 @@ static unsigned long samsung_dsim_set_pll(struct samsung_dsim *dsi,
+ 	}
+ 	dev_dbg(dsi->dev, "PLL freq %lu, (p %d, m %d, s %d)\n", fout, p, m, s);
+ 
+-	writel(driver_data->reg_values[PLL_TIMER],
++	/* Chagall vendor EXYNOS5420 DPHY_PLL_STABLE_TIME register value. */
++	writel(dsi->exynos5420_mic ? 20000 : driver_data->reg_values[PLL_TIMER],
+ 	       dsi->reg_base + driver_data->plltmr_reg);
+ 
+ 	reg = DSIM_PLL_EN | DSIM_PLL(p, driver_data->pll_p_offset)
+@@ -874,6 +875,22 @@ static unsigned long samsung_dsim_set_pll(struct samsung_dsim *dsi,
+ 
+ 	samsung_dsim_write(dsi, DSIM_PLLCTRL_REG, reg);
+ 
++	if (dsi->exynos5420_mic) {
++		/* Match the vendor polling cadence, with a bounded retry count. */
++		for (timeout = 100; timeout > 0; timeout--) {
++			usleep_range(1000, 1100);
++			reg = samsung_dsim_read(dsi, DSIM_STATUS_REG);
++			if (reg & BIT(driver_data->pll_stable_bit)) {
++				dsi->hs_clock = fout;
++				return fout;
++			}
++		}
++		dev_err(dsi->dev, "Chagall PLL failed to stabilize\n");
++		reg = samsung_dsim_read(dsi, DSIM_PLLCTRL_REG);
++		samsung_dsim_write(dsi, DSIM_PLLCTRL_REG, reg & ~DSIM_PLL_EN);
++		return 0;
++	}
++
+ 	timeout = 3000;
+ 	do {
+ 		if (timeout-- == 0) {

@@ -1,0 +1,120 @@
+diff --git a/drivers/gpu/drm/exynos/Kconfig b/drivers/gpu/drm/exynos/Kconfig
+index 0d13828..ccac1c8 100644
+--- a/drivers/gpu/drm/exynos/Kconfig
++++ b/drivers/gpu/drm/exynos/Kconfig
+@@ -85,7 +85,7 @@ config DRM_EXYNOS_HDMI
+ 
+ config DRM_EXYNOS_MIC
+ 	bool "Mobile Image Compressor"
+-	depends on DRM_EXYNOS5433_DECON
++	depends on DRM_EXYNOS5433_DECON || DRM_EXYNOS_FIMD
+ 	help
+ 	  Choose this option if you want to use Exynos MIC for DRM.
+ 
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_mic.c b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+index e68c954..101d6a5 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_mic.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+@@ -34,6 +34,10 @@
+ #define MIC0_I80_MUX	(1 << 1)
+ #define MIC0_ON_MUX	(1 << 5)
+ 
++/* Exynos5420 display routing (DISP1BLK_CFG). */
++#define EXYNOS5420_DISP1BLK_CFG	0x0214
++#define EXYNOS5420_MIC_BYPASS	BIT(11)
++
+ /* MIC registers */
+ #define MIC_OP				0x0
+ #define MIC_IP_VER			0x0004
+@@ -99,6 +103,7 @@ struct exynos_mic {
+ 	struct regmap *sysreg;
+ 	struct clk *clks[NUM_CLKS];
+ 
++	bool is_exynos5420;
+ 	bool i80_mode;
+ 	struct videomode vm;
+ 	struct drm_bridge bridge;
+@@ -111,6 +116,15 @@ static void mic_set_path(struct exynos_mic *mic, bool enable)
+ 	int ret;
+ 	unsigned int val;
+ 
++	if (mic->is_exynos5420) {
++		ret = regmap_update_bits(mic->sysreg, EXYNOS5420_DISP1BLK_CFG,
++					 EXYNOS5420_MIC_BYPASS,
++					 enable ? 0 : EXYNOS5420_MIC_BYPASS);
++		if (ret)
++			DRM_DEV_ERROR(mic->dev, "mic: Failed to select path\n");
++		return;
++	}
++
+ 	ret = regmap_read(mic->sysreg, DSD_CFG_MUX, &val);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(mic->dev,
+@@ -187,11 +201,38 @@ static void mic_set_img_size(struct exynos_mic *mic)
+ 	writel(reg, mic->reg + MIC_IMG_SIZE);
+ }
+ 
++/* Exynos5420 vendor Chagall video-mode timing and encoder parameters. */
++static void mic_set_output_timing_5420(struct exynos_mic *mic)
++{
++	const struct videomode *vm = &mic->vm;
++	u32 bs = (vm->hactive / 4) * 2 + vm->hactive % 4;
++	u32 hfp = vm->hfront_porch + bs;
++	u32 period = vm->hsync_len + vm->hback_porch + bs + hfp;
++	u32 timing0 = MIC_H_PULSE_WIDTH_2D(vm->hsync_len) |
++		      MIC_H_PERIOD_PIXEL_2D(period);
++	u32 timing1 = MIC_HBP_SIZE_2D(vm->hback_porch) |
++		      MIC_HFP_SIZE_2D(hfp);
++
++	writel(timing0, mic->reg + MIC_2D_OUTPUT_TIMING_0);
++	writel(timing1, mic->reg + MIC_2D_OUTPUT_TIMING_1);
++	writel(bs, mic->reg + MIC_2D_OUTPUT_TIMING_2);
++	writel(timing0, mic->reg + MIC_3D_OUTPUT_TIMING_0);
++	writel(timing1, mic->reg + MIC_3D_OUTPUT_TIMING_1);
++	writel(bs, mic->reg + MIC_3D_OUTPUT_TIMING_2);
++	writel(0x02001800, mic->reg + MIC_CORE_PARA_0);
++	writel(0x10080802, mic->reg + MIC_CORE_PARA_1);
++}
++
+ static void mic_set_output_timing(struct exynos_mic *mic)
+ {
+ 	struct videomode vm = mic->vm;
+ 	u32 reg, bs_size_2d;
+ 
++	if (mic->is_exynos5420) {
++		mic_set_output_timing_5420(mic);
++		return;
++	}
++
+ 	DRM_DEV_DEBUG(mic->dev, "w: %u, h: %u\n", vm.hactive, vm.vactive);
+ 	bs_size_2d = ((vm.hactive >> 2) << 1) + (vm.vactive % 4);
+ 	reg = MIC_BS_SIZE_2D(bs_size_2d);
+@@ -265,6 +306,10 @@ static void mic_pre_enable(struct drm_bridge *bridge)
+ 	mutex_lock(&mic_mutex);
+ 	if (mic->enabled)
+ 		goto unlock;
++	if (mic->is_exynos5420 && mic->i80_mode) {
++		DRM_DEV_ERROR(mic->dev, "mic: Exynos5420 command mode unsupported\n");
++		goto unlock;
++	}
+ 
+ 	ret = pm_runtime_resume_and_get(mic->dev);
+ 	if (ret < 0)
+@@ -289,6 +334,8 @@ static void mic_pre_enable(struct drm_bridge *bridge)
+ 	return;
+ 
+ turn_off:
++	if (mic->is_exynos5420)
++		mic_set_path(mic, 0);
+ 	pm_runtime_put(mic->dev);
+ unlock:
+ 	mutex_unlock(&mic_mutex);
+@@ -388,6 +435,8 @@ static int exynos_mic_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	mic->dev = dev;
++	mic->is_exynos5420 = of_device_is_compatible(dev->of_node,
++						   "samsung,exynos5420-mic");
+ 
+ 	ret = of_address_to_resource(dev->of_node, 0, &res);
+ 	if (ret) {

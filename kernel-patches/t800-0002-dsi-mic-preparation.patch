@@ -1,0 +1,189 @@
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 272e625..691e17b 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -103,6 +103,12 @@
+ #define DSIM_STOP_STATE_CNT(x)		(((x) & 0x7ff) << 21)
+ #define DSIM_STOP_STATE_CNT_MASK	(0x7ff << 21)
+ 
++/* Exynos5420 vendor MIC transport registers (legacy DSIM layout). */
++#define DSIM_5420_MIC_CTRL		0x88
++#define DSIM_5420_MIC_EN		BIT(1)
++#define DSIM_5420_MIC_ON_H		0x90
++#define DSIM_5420_MIC_ON_HFP		0x9c
++
+ /* DSIM_MDRESOL */
+ #define DSIM_MAIN_STAND_BY		BIT(31)
+ #define DSIM_MAIN_VRESOL(x, num_bits)	(((x) & ((1 << (num_bits)) - 1)) << 16)
+@@ -1160,14 +1166,48 @@ static int samsung_dsim_init_link(struct samsung_dsim *dsi)
+ 	return 0;
+ }
+ 
++static u32 samsung_dsim_mic_width(const struct drm_display_mode *m)
++{
++	return (m->hdisplay / 4) * 2 + m->hdisplay % 4;
++}
++
++static void samsung_dsim_set_5420_mic(struct samsung_dsim *dsi, bool enable)
++{
++	u32 reg = readl(dsi->reg_base + DSIM_5420_MIC_CTRL);
++	u32 width;
++
++	if (enable) {
++		width = samsung_dsim_mic_width(&dsi->mode);
++		writel(width, dsi->reg_base + DSIM_5420_MIC_ON_H);
++		writel(width + dsi->mode.hsync_start - dsi->mode.hdisplay,
++		       dsi->reg_base + DSIM_5420_MIC_ON_HFP);
++		reg |= DSIM_5420_MIC_EN;
++	} else {
++		reg &= ~DSIM_5420_MIC_EN;
++	}
++	writel(reg, dsi->reg_base + DSIM_5420_MIC_CTRL);
++}
++
+ static void samsung_dsim_set_display_mode(struct samsung_dsim *dsi)
+ {
+ 	struct drm_display_mode *m = &dsi->mode;
+ 	unsigned int num_bits_resol = dsi->driver_data->num_bits_resol;
+ 	unsigned int main_vsa_offset = dsi->driver_data->main_vsa_offset;
+-	u32 reg;
++	u32 reg, width = m->hdisplay;
+ 
+-	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO) {
++	if (dsi->exynos5420_mic) {
++		/* The vendor driver passes pixel porch counts, not byte counts. */
++		reg = DSIM_CMD_ALLOW(6) | DSIM_STABLE_VFP(1) |
++		      DSIM_MAIN_VBP(m->vtotal - m->vsync_end);
++		samsung_dsim_write(dsi, DSIM_MVPORCH_REG, reg);
++		reg = DSIM_MAIN_HFP(m->hsync_start - m->hdisplay) |
++		      DSIM_MAIN_HBP(m->htotal - m->hsync_end);
++		samsung_dsim_write(dsi, DSIM_MHPORCH_REG, reg);
++		reg = DSIM_MAIN_VSA(m->vsync_end - m->vsync_start, main_vsa_offset) |
++		      DSIM_MAIN_HSA(m->hsync_end - m->hsync_start);
++		samsung_dsim_write(dsi, DSIM_MSYNC_REG, reg);
++		width = samsung_dsim_mic_width(m);
++	} else if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO) {
+ 		u64 byte_clk = dsi->hs_clock / 8;
+ 		u64 pix_clk = m->clock * 1000;
+ 
+@@ -1195,7 +1235,7 @@ static void samsung_dsim_set_display_mode(struct samsung_dsim *dsi)
+ 			| DSIM_MAIN_HSA(hsa);
+ 		samsung_dsim_write(dsi, DSIM_MSYNC_REG, reg);
+ 	}
+-	reg =  DSIM_MAIN_HRESOL(m->hdisplay, num_bits_resol) |
++	reg =  DSIM_MAIN_HRESOL(width, num_bits_resol) |
+ 		DSIM_MAIN_VRESOL(m->vdisplay, num_bits_resol);
+ 
+ 	samsung_dsim_write(dsi, DSIM_MDRESOL_REG, reg);
+@@ -1672,6 +1712,14 @@ static void samsung_dsim_atomic_enable(struct drm_bridge *bridge,
+ {
+ 	struct samsung_dsim *dsi = bridge_to_dsi(bridge);
+ 
++	if (dsi->exynos5420_mic) {
++		if (!(dsi->state & DSIM_STATE_ENABLED) ||
++		    !(dsi->state & DSIM_STATE_INITIALIZED)) {
++			dev_err(dsi->dev, "MIC transport: DSI link not initialized\n");
++			return;
++		}
++		samsung_dsim_set_5420_mic(dsi, true);
++	}
+ 	samsung_dsim_set_display_mode(dsi);
+ 	samsung_dsim_set_display_enable(dsi, true);
+ 
+@@ -1687,6 +1735,8 @@ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+ 		return;
+ 
+ 	samsung_dsim_set_display_enable(dsi, false);
++	if (dsi->exynos5420_mic && (dsi->state & DSIM_STATE_INITIALIZED))
++		samsung_dsim_set_5420_mic(dsi, false);
+ 	dsi->state &= ~DSIM_STATE_VIDOUT_AVAILABLE;
+ }
+ 
+@@ -1767,6 +1817,26 @@ static int samsung_dsim_atomic_check(struct drm_bridge *bridge,
+ 	struct samsung_dsim *dsi = bridge_to_dsi(bridge);
+ 	struct drm_display_mode *adjusted_mode = &crtc_state->adjusted_mode;
+ 
++	/* Initial Chagall bring-up is limited to its documented native mode. */
++	if (dsi->exynos5420_mic) {
++		const struct drm_display_mode *m = adjusted_mode;
++
++		if (m->hdisplay != 2560 || m->vdisplay != 1600 ||
++		    m->hsync_start - m->hdisplay != 12 ||
++		    m->hsync_end - m->hsync_start != 4 ||
++		    m->htotal - m->hsync_end != 4 ||
++		    m->vsync_start - m->vdisplay != 10 ||
++		    m->vsync_end - m->vsync_start != 1 ||
++		    m->vtotal - m->vsync_end != 3 ||
++		    dsi->lanes != 4 || dsi->format != MIPI_DSI_FMT_RGB888 ||
++		    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO) ||
++		    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST) ||
++		    dsi->burst_clk_rate != 896000000 ||
++		    dsi->esc_clk_rate != 16000000)
++			return -EINVAL;
++		return 0;
++	}
++
+ 	/*
+ 	 * The i.MX8M Mini/Nano glue logic between LCDIF and DSIM
+ 	 * inverts HS/VS/DE sync signals polarity, therefore, while
+@@ -2055,6 +2125,11 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+ 	struct device_node *endpoint;
+ 	int i, nr_lanes, ret;
+ 
++	/* Experimental opt-in; no existing DT node selects this transport. */
++	dsi->exynos5420_mic = of_property_read_bool(node, "samsung,mic");
++	if (dsi->exynos5420_mic && !dsi->plat_data->has_exynos5420_mic)
++		return -EINVAL;
++
+ 	ret = samsung_dsim_of_read_u32(node, "samsung,pll-clock-frequency",
+ 				       &dsi->pll_clk_rate, 1);
+ 	/* If it doesn't exist, read it from the clock instead of failing */
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_dsi.c b/drivers/gpu/drm/exynos/exynos_drm_dsi.c
+index c4d098a..860bb94 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_dsi.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_dsi.c
+@@ -144,6 +144,13 @@ static const struct samsung_dsim_plat_data exynos5410_dsi_pdata = {
+ 	.host_ops = &exynos_dsi_exynos_host_ops,
+ };
+ 
++/* Exynos5420 uses the legacy register layout, including 11-bit MDRESOL. */
++static const struct samsung_dsim_plat_data exynos5420_dsi_pdata = {
++	.hw_type = DSIM_TYPE_EXYNOS5410,
++	.has_exynos5420_mic = true,
++	.host_ops = &exynos_dsi_exynos_host_ops,
++};
++
+ static const struct samsung_dsim_plat_data exynos5422_dsi_pdata = {
+ 	.hw_type = DSIM_TYPE_EXYNOS5422,
+ 	.host_ops = &exynos_dsi_exynos_host_ops,
+@@ -172,6 +179,10 @@ static const struct of_device_id exynos_dsi_of_match[] = {
+ 		.compatible = "samsung,exynos5410-mipi-dsi",
+ 		.data = &exynos5410_dsi_pdata,
+ 	},
++	{
++		.compatible = "samsung,exynos5420-mipi-dsi",
++		.data = &exynos5420_dsi_pdata,
++	},
+ 	{
+ 		.compatible = "samsung,exynos5422-mipi-dsi",
+ 		.data = &exynos5422_dsi_pdata,
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 31d7ed5..174c518 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -94,6 +94,7 @@ struct samsung_dsim_host_ops {
+ 
+ struct samsung_dsim_plat_data {
+ 	enum samsung_dsim_type hw_type;
++	bool has_exynos5420_mic;
+ 	const struct samsung_dsim_host_ops *host_ops;
+ };
+ 
+@@ -119,6 +120,7 @@ struct samsung_dsim {
+ 	u32 mode_flags;
+ 	u32 format;
+ 
++	bool exynos5420_mic;
+ 	bool swap_dn_dp_clk;
+ 	bool swap_dn_dp_data;
+ 	int state;

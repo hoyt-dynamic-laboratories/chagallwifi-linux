@@ -1,0 +1,166 @@
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
+index 3b580db..66a864a 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
+@@ -75,8 +75,8 @@
+ };
+ 
+ /*
+- * Experimental Chagall display path. Keep all three devices disabled until
+- * the board revision, DSI PLL and display clock configuration are verified.
++ * Experimental Chagall display path for the verified revision-7 test unit.
++ * Not yet hardware validated.
+  * MIC is attached by the Exynos DSI component using the samsung,mic phandle.
+  */
+ &soc {
+@@ -88,17 +88,17 @@
+ 		clocks = <&clock CLK_FIMD1>, <&clock CLK_SCLK_FIMD1>,
+ 			 <&clock CLK_DISP1_GATE10>, <&clock CLK_DISP1_GATE11>;
+ 		clock-names = "fimd", "sclk_fimd", "disp1-gate10", "disp1-gate11";
+-		status = "disabled";
++		status = "okay";
+ 	};
+ };
+ 
+ &fimd {
+ 	samsung,mic;
+ 	samsung,invert-vclk;
+-	/* Request the panel mode clock; actual CMU rounding is unverified. */
++	/* Vendor source clock; match the existing bootloader clock tree. */
+ 	assigned-clocks = <&clock CLK_SCLK_FIMD1>;
+-	assigned-clock-rates = <249847000>;
+-	status = "disabled";
++	assigned-clock-rates = <266000000>;
++	status = "okay";
+ };
+ 
+ &dsi {
+@@ -111,7 +111,7 @@
+ 	/* Vendor PMS gives 448 MHz in software; wire rate unverified. */
+ 	samsung,burst-clock-frequency = <448000000>;
+ 	samsung,esc-clock-frequency = <16000000>;
+-	status = "disabled";
++	status = "okay";
+ 
+ 	panel@0 {
+ 		compatible = "samsung,s6tnmr7";
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 5dac4c6..dd8f649 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -882,6 +882,8 @@ static unsigned long samsung_dsim_set_pll(struct samsung_dsim *dsi,
+ 			reg = samsung_dsim_read(dsi, DSIM_STATUS_REG);
+ 			if (reg & BIT(driver_data->pll_stable_bit)) {
+ 				dsi->hs_clock = fout;
++				dev_info(dsi->dev, "Chagall PLL locked: ref=%lu PMS=%u/%u/%u calculated=%lu\n",
++					 fin, p, m, s, fout);
+ 				return fout;
+ 			}
+ 		}
+@@ -1778,6 +1780,7 @@ static void samsung_dsim_atomic_pre_enable(struct drm_bridge *bridge,
+ 		samsung_dsim_set_5420_mic(dsi, true);
+ 		samsung_dsim_set_display_mode(dsi);
+ 		ops->mic_link_ready(dsi, true);
++		dev_info(dsi->dev, "Chagall DSI compressed transport configured\n");
+ 	} else if (!samsung_dsim_hw_is_exynos(dsi->plat_data->hw_type)) {
+ 		ret = samsung_dsim_init(dsi);
+ 		if (ret)
+@@ -1906,7 +1909,8 @@ static int samsung_dsim_atomic_check(struct drm_bridge *bridge,
+ 	if (dsi->exynos5420_mic) {
+ 		const struct drm_display_mode *m = adjusted_mode;
+ 
+-		if (m->hdisplay != 2560 || m->vdisplay != 1600 ||
++		if (m->clock != 266000 ||
++		    m->hdisplay != 2560 || m->vdisplay != 1600 ||
+ 		    m->hsync_start - m->hdisplay != 12 ||
+ 		    m->hsync_end - m->hsync_start != 4 ||
+ 		    m->htotal - m->hsync_end != 4 ||
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fimd.c b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+index b9d8d5a..23426cb 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fimd.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+@@ -438,6 +438,11 @@ static int fimd_atomic_check(struct exynos_drm_crtc *crtc,
+ 	}
+ 
+ 	lcd_rate = clk_get_rate(ctx->lcd_clk);
++	if (ctx->use_mic && (lcd_rate != 266000000 || ideal_clk != lcd_rate)) {
++		dev_err(ctx->dev, "Chagall requires 266 MHz FIMD clock; actual %lu, requested %lu\n",
++			lcd_rate, ideal_clk);
++		return -EINVAL;
++	}
+ 	if (2 * lcd_rate < ideal_clk) {
+ 		DRM_DEV_ERROR(ctx->dev,
+ 			      "sclk_fimd clock too low(%lu) for requested pixel clock(%lu)\n",
+@@ -590,8 +595,12 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
+ 		val |= VIDCON0_CLKVAL_F(ctx->clkdiv - 1) | VIDCON0_CLKDIR;
+ 
+ 	writel(val, ctx->regs + VIDCON0);
+-	if (ctx->use_mic)
++	if (ctx->use_mic) {
+ 		crtc->mic_scanout_ready = true;
++		dev_info(ctx->dev, "Chagall scanout configured: %dx%d, clock %lu, divider %u\n",
++			 mode->hdisplay, mode->vdisplay, clk_get_rate(ctx->lcd_clk),
++			 ctx->clkdiv);
++	}
+ }
+ 
+ static void fimd_win_set_bldeq(struct fimd_context *ctx, unsigned int win,
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_mic.c b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+index f0cd107..76064e7 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_mic.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+@@ -328,6 +328,13 @@ static void mic_pre_enable(struct drm_bridge *bridge)
+ 		goto unlock;
+ 	}
+ 
++	if (mic->is_exynos5420 && clk_get_rate(mic->clks[1]) != 266000000) {
++		dev_err(mic->dev, "Chagall MIC: unexpected FIMD clock %lu\n",
++			clk_get_rate(mic->clks[1]));
++		pm_runtime_put_sync(mic->dev);
++		goto unlock;
++	}
++
+ 	ret = mic_set_path(mic, true);
+ 	if (ret && mic->is_exynos5420)
+ 		goto turn_off;
+@@ -344,8 +351,12 @@ static void mic_pre_enable(struct drm_bridge *bridge)
+ 	mic_set_output_timing(mic);
+ 	mic_set_reg_on(mic, 1);
+ 	mic->enabled = 1;
+-	if (mic->is_exynos5420)
++	if (mic->is_exynos5420) {
+ 		mic->crtc->mic_ready = true;
++		dev_info(mic->dev, "Chagall MIC configured: OP=%08x SIZE=%08x BS=%08x\n",
++			 readl(mic->reg + MIC_OP), readl(mic->reg + MIC_IMG_SIZE),
++			 readl(mic->reg + MIC_2D_OUTPUT_TIMING_2));
++	}
+ 	mutex_unlock(&mic_mutex);
+ 
+ 	return;
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+index 78e1cf1..dabf5d2 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+@@ -283,6 +283,7 @@ static int s6tnmr7_enable(struct drm_panel *panel)
+ 		return ret;
+ 	}
+ 	ctx->enabled = true;
++	dev_info(&ctx->dsi->dev, "Chagall display-on command completed\n");
+ 	return 0;
+ }
+ 
+@@ -315,11 +316,11 @@ static int s6tnmr7_unprepare(struct drm_panel *panel)
+ 	return ret ?: off;
+ }
+ 
+-/* Native timing from board-chagall-display.c, nominal 60 Hz as used by
+- * s3c_fb_missing_pixclock(). Actual divider/clock needs target validation.
++/* Vendor timing and 266 MHz source clock with FIMD divider 1.
++ * Report the expected actual scanout clock, not the nominal 60 Hz.
+  */
+ static const struct drm_display_mode s6tnmr7_mode = {
+-	.clock = 249847,
++	.clock = 266000,
+ 	.hdisplay = 2560,
+ 	.hsync_start = 2572,
+ 	.hsync_end = 2576,

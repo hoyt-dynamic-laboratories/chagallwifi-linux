@@ -1,0 +1,57 @@
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
+index 1319344..d4c2520 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
+@@ -73,3 +73,52 @@
+ 		regulator-off-in-suspend;
+ 	};
+ };
++
++/*
++ * Experimental Chagall display path. Keep all three devices disabled until
++ * the board revision, DSI PLL and display clock configuration are verified.
++ * MIC is attached by the Exynos DSI component using the samsung,mic phandle.
++ */
++&soc {
++	mic: mic@145a0000 {
++		compatible = "samsung,exynos5420-mic";
++		reg = <0x145a0000 0x80>;
++		samsung,disp-syscon = <&sysreg_system_controller>;
++		power-domains = <&disp_pd>;
++		clocks = <&clock CLK_FIMD1>, <&clock CLK_SCLK_FIMD1>,
++			 <&clock CLK_DISP1_GATE10>, <&clock CLK_DISP1_GATE11>;
++		clock-names = "fimd", "sclk_fimd", "disp1-gate10", "disp1-gate11";
++		status = "disabled";
++	};
++};
++
++&fimd {
++	samsung,mic;
++	samsung,invert-vclk;
++	/* Request the panel mode clock; actual CMU rounding is unverified. */
++	assigned-clocks = <&clock CLK_SCLK_FIMD1>;
++	assigned-clock-rates = <249847000>;
++	status = "disabled";
++};
++
++&dsi {
++	compatible = "samsung,exynos5420-mipi-dsi";
++	samsung,mic = <&mic>;
++	power-domains = <&disp_pd>;
++	vddcore-supply = <&ldo6_reg>;
++	vddio-supply = <&ldo7_reg>;
++	samsung,pll-clock-frequency = <24000000>;
++	/* Provisional: match the driver's opt-in checks, not verified PLL PMS. */
++	samsung,burst-clock-frequency = <896000000>;
++	samsung,esc-clock-frequency = <16000000>;
++	status = "disabled";
++
++	panel@0 {
++		compatible = "samsung,s6tnmr7";
++		reg = <0>;
++		enable-gpios = <&gpg1 2 GPIO_ACTIVE_HIGH>;
++		ready-gpios = <&gpx3 6 GPIO_ACTIVE_HIGH>;
++		/* Original board enables this supply only on revision >= 3. */
++		tcon-supply = <&ldo29_reg>;
++	};
++};

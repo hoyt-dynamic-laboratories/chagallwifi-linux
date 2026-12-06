@@ -1,0 +1,67 @@
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index dd8f649..e9d7a29 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -2236,7 +2236,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+ 	int i, nr_lanes, ret;
+ 
+ 	/* Experimental opt-in; no existing DT node selects this transport. */
+-	dsi->exynos5420_mic = of_property_read_bool(node, "samsung,mic");
++	/* The MIC property is a phandle, not a boolean. */
++	dsi->exynos5420_mic = of_property_present(node, "samsung,mic");
+ 	if (dsi->exynos5420_mic && (!dsi->plat_data->has_exynos5420_mic ||
+ 				   !dsi->plat_data->host_ops ||
+ 				   !dsi->plat_data->host_ops->mic_ready ||
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fb.c b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+index ddd73e7..6cdc7c1 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fb.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+@@ -151,8 +151,47 @@ dma_addr_t exynos_drm_fb_dma_addr(struct drm_framebuffer *fb, int index)
+ 	return exynos_gem->dma_addr + fb->offsets[index];
+ }
+ 
++/* The Exynos5 fork enables the CRTC before bridge pre-enable. The
++ * Chagall MIC path needs MIC, DSIM and the panel prepared first. Use the
++ * exported stages in the required order, keeping the ordinary RPM tail
++ * for commits without a Chagall MIC modeset.
++ */
++static void exynos_drm_commit_tail(struct drm_atomic_state *state)
++{
++	struct drm_device *dev = state->dev;
++	struct drm_crtc_state *new_crtc_state;
++	struct drm_crtc *crtc;
++	bool mic_modeset = false;
++	int i;
++
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
++		if (to_exynos_crtc(crtc)->mic_required &&
++		    new_crtc_state->active &&
++		    drm_atomic_crtc_needs_modeset(new_crtc_state)) {
++			mic_modeset = true;
++			break;
++		}
++	}
++
++	if (!mic_modeset) {
++		drm_atomic_helper_commit_tail_rpm(state);
++		return;
++	}
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
++	drm_atomic_helper_commit_crtc_enable(dev, state);
++	drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
++	drm_atomic_helper_commit_writebacks(dev, state);
++	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_vblanks(dev, state);
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
+ static struct drm_mode_config_helper_funcs exynos_drm_mode_config_helpers = {
+-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++	.atomic_commit_tail = exynos_drm_commit_tail,
+ };
+ 
+ static const struct drm_mode_config_funcs exynos_drm_mode_config_funcs = {

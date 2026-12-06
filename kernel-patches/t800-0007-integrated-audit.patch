@@ -1,0 +1,304 @@
+diff --git a/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts b/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
+index d4c2520..3b580db 100644
+--- a/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
++++ b/arch/arm/boot/dts/samsung/exynos5420-chagall-wifi.dts
+@@ -108,8 +108,8 @@
+ 	vddcore-supply = <&ldo6_reg>;
+ 	vddio-supply = <&ldo7_reg>;
+ 	samsung,pll-clock-frequency = <24000000>;
+-	/* Provisional: match the driver's opt-in checks, not verified PLL PMS. */
+-	samsung,burst-clock-frequency = <896000000>;
++	/* Vendor PMS gives 448 MHz in software; wire rate unverified. */
++	samsung,burst-clock-frequency = <448000000>;
+ 	samsung,esc-clock-frequency = <16000000>;
+ 	status = "disabled";
+ 
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 5a9620f..0bea77b 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -817,7 +817,23 @@ static unsigned long samsung_dsim_set_pll(struct samsung_dsim *dsi,
+ 	}
+ 	dev_dbg(dsi->dev, "PLL ref clock freq %lu\n", fin);
+ 
+-	fout = samsung_dsim_pll_find_pms(dsi, fin, freq, &p, &m, &s);
++	/* Chagall's vendor driver programs these exact PMS fields. Its
++	 * software PLL output is 448 MHz, despite the 896 Mbps comment in
++	 * the board file. Do not double M to match that comment, or apply
++	 * the generic 500 MHz VCO minimum to this experimental path.
++	 */
++	if (dsi->exynos5420_mic) {
++		if (fin != 24000000 || freq != 448000000) {
++			dev_err(dsi->dev, "unexpected Chagall PLL reference/request\n");
++			return 0;
++		}
++		p = 3;
++		m = 56;
++		s = 0;
++		fout = 448000000;
++	} else {
++		fout = samsung_dsim_pll_find_pms(dsi, fin, freq, &p, &m, &s);
++	}
+ 	if (!fout) {
+ 		dev_err(dsi->dev,
+ 			"failed to find PLL PMS for requested frequency\n");
+@@ -937,6 +953,16 @@ static void samsung_dsim_set_phy_ctrl(struct samsung_dsim *dsi)
+ 	int hs_exit, hs_prepare, hs_zero, hs_trail;
+ 	unsigned long long byte_clock = dsi->hs_clock / 8;
+ 
++	if (dsi->exynos5420_mic) {
++		/* Exact vendor D-PHY timing fields, not a generic rate-derived
++		 * calculation based on the unresolved physical lane bit rate.
++		 */
++		samsung_dsim_write(dsi, DSIM_PHYCTRL_REG, 0x0af);
++		samsung_dsim_write(dsi, DSIM_PHYTIMING_REG, 0x060b);
++		samsung_dsim_write(dsi, DSIM_PHYTIMING1_REG, 0x07270d08);
++		samsung_dsim_write(dsi, DSIM_PHYTIMING2_REG, 0x090d0b);
++		return;
++	}
+ 	if (driver_data->has_freqband)
+ 		return;
+ 
+@@ -1158,7 +1184,8 @@ static int samsung_dsim_init_link(struct samsung_dsim *dsi)
+ 
+ 	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
+ 	reg &= ~DSIM_STOP_STATE_CNT_MASK;
+-	reg |= DSIM_STOP_STATE_CNT(driver_data->reg_values[STOP_STATE_CNT]);
++	reg |= DSIM_STOP_STATE_CNT(dsi->exynos5420_mic ? 0x10 :
++				   driver_data->reg_values[STOP_STATE_CNT]);
+ 	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, reg);
+ 
+ 	reg = DSIM_BTA_TIMEOUT(0xff) | DSIM_LPDR_TIMEOUT(0xffff);
+@@ -1748,8 +1775,10 @@ static void samsung_dsim_atomic_enable(struct drm_bridge *bridge,
+ 
+ 	if (dsi->exynos5420_mic) {
+ 		if (!(dsi->state & DSIM_STATE_ENABLED) ||
+-		    !(dsi->state & DSIM_STATE_INITIALIZED)) {
+-			dev_err(dsi->dev, "MIC transport: DSI link not initialized\n");
++		    !(dsi->state & DSIM_STATE_INITIALIZED) ||
++		    !dsi->mic_panel || !dsi->mic_panel->prepared ||
++		    !dsi->plat_data->host_ops->mic_scanout_ready(dsi)) {
++			dev_err(dsi->dev, "MIC transport: panel or scanout not ready\n");
+ 			return;
+ 		}
+ 	} else {
+@@ -1870,7 +1899,8 @@ static int samsung_dsim_atomic_check(struct drm_bridge *bridge,
+ 		    dsi->lanes != 4 || dsi->format != MIPI_DSI_FMT_RGB888 ||
+ 		    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO) ||
+ 		    !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST) ||
+-		    dsi->burst_clk_rate != 896000000 ||
++		    dsi->pll_clk_rate != 24000000 ||
++		    dsi->burst_clk_rate != 448000000 ||
+ 		    dsi->esc_clk_rate != 16000000)
+ 			return -EINVAL;
+ 		return 0;
+@@ -2040,6 +2070,10 @@ of_find_panel_or_bridge:
+ 		return -ENODEV;
+ 
+ 	panel = of_drm_find_panel(remote);
++	if (dsi->exynos5420_mic && IS_ERR(panel)) {
++		of_node_put(remote);
++		return PTR_ERR(panel);
++	}
+ 	if (!IS_ERR(panel)) {
+ 		dsi->out_bridge = devm_drm_panel_bridge_add(dev, panel);
+ 	} else {
+@@ -2075,10 +2109,14 @@ of_find_panel_or_bridge:
+ 			goto err_remove_bridge;
+ 	}
+ 
++	if (dsi->exynos5420_mic)
++		dsi->mic_panel = panel;
+ 	if (pdata->host_ops && pdata->host_ops->attach) {
+ 		ret = pdata->host_ops->attach(dsi, device);
+-		if (ret)
++		if (ret) {
++			dsi->mic_panel = NULL;
+ 			goto err_unregister_te_irq;
++		}
+ 	}
+ 
+ 	dsi->lanes = device->lanes;
+@@ -2105,6 +2143,7 @@ static int samsung_dsim_host_detach(struct mipi_dsi_host *host,
+ 
+ 	if (pdata->host_ops && pdata->host_ops->detach)
+ 		pdata->host_ops->detach(dsi, device);
++	dsi->mic_panel = NULL;
+ 
+ 	samsung_dsim_unregister_te_irq(dsi);
+ 
+@@ -2123,6 +2162,17 @@ static ssize_t samsung_dsim_host_transfer(struct mipi_dsi_host *host,
+ 	if (!(dsi->state & DSIM_STATE_ENABLED))
+ 		return -EINVAL;
+ 
++	/* Panel bridge enable callbacks cannot propagate a preceding bridge's
++	 * failure. Do not light Chagall if video could not be started.
++	 */
++	if (dsi->exynos5420_mic && msg->tx_len &&
++	    (msg->type == MIPI_DSI_DCS_SHORT_WRITE ||
++	     msg->type == MIPI_DSI_DCS_SHORT_WRITE_PARAM ||
++	     msg->type == MIPI_DSI_DCS_LONG_WRITE) &&
++	    *(const u8 *)msg->tx_buf == MIPI_DCS_SET_DISPLAY_ON &&
++	    !(dsi->state & DSIM_STATE_VIDOUT_AVAILABLE))
++		return -EIO;
++
+ 	ret = samsung_dsim_init(dsi);
+ 	if (ret)
+ 		return ret;
+@@ -2169,7 +2219,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+ 	if (dsi->exynos5420_mic && (!dsi->plat_data->has_exynos5420_mic ||
+ 				   !dsi->plat_data->host_ops ||
+ 				   !dsi->plat_data->host_ops->mic_ready ||
+-				   !dsi->plat_data->host_ops->mic_link_ready))
++				   !dsi->plat_data->host_ops->mic_link_ready ||
++				   !dsi->plat_data->host_ops->mic_scanout_ready))
+ 		return -EINVAL;
+ 
+ 	ret = samsung_dsim_of_read_u32(node, "samsung,pll-clock-frequency",
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_drv.h b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+index 89cab08..7d56a6f 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_drv.h
++++ b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+@@ -25,6 +25,7 @@
+ 
+ struct drm_crtc_state;
+ struct drm_display_mode;
++struct drm_panel;
+ 
+ #define to_exynos_crtc(x)	container_of(x, struct exynos_drm_crtc, base)
+ #define to_exynos_plane(x)	container_of(x, struct exynos_drm_plane, base)
+@@ -176,6 +177,8 @@ struct exynos_drm_crtc {
+ 	bool				mic_required;
+ 	bool				mic_ready;
+ 	bool				mic_dsi_ready;
++	bool				mic_scanout_ready;
++	struct drm_panel		*mic_panel;
+ };
+ 
+ static inline void exynos_drm_pipe_clk_enable(struct exynos_drm_crtc *crtc,
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_dsi.c b/drivers/gpu/drm/exynos/exynos_drm_dsi.c
+index f51ddbe..105fb78 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_dsi.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_dsi.c
+@@ -48,6 +48,8 @@ static int exynos_dsi_host_attach(struct samsung_dsim *dsim,
+ 						   chain_node), 0);
+ 	if (ret && dsim->exynos5420_mic)
+ 		return ret;
++	if (dsim->exynos5420_mic)
++		dsi->mic_crtc->mic_panel = dsim->mic_panel;
+ 
+ 	mutex_lock(&drm->mode_config.mutex);
+ 
+@@ -71,6 +73,8 @@ static void exynos_dsi_host_detach(struct samsung_dsim *dsim,
+ 	struct exynos_dsi *dsi = dsim->priv;
+ 	struct drm_device *drm = dsi->encoder.dev;
+ 
++	if (dsi->mic_crtc)
++		dsi->mic_crtc->mic_panel = NULL;
+ 	if (drm->mode_config.poll_enabled)
+ 		drm_kms_helper_hotplug_event(drm);
+ }
+@@ -167,6 +171,13 @@ static bool exynos_dsi_mic_ready(struct samsung_dsim *dsim)
+ 	return dsi->mic_crtc && dsi->mic_crtc->mic_ready;
+ }
+ 
++static bool exynos_dsi_mic_scanout_ready(struct samsung_dsim *dsim)
++{
++	struct exynos_dsi *dsi = dsim->priv;
++
++	return dsi->mic_crtc && dsi->mic_crtc->mic_scanout_ready;
++}
++
+ static void exynos_dsi_mic_link_ready(struct samsung_dsim *dsim, bool ready)
+ {
+ 	struct exynos_dsi *dsi = dsim->priv;
+@@ -177,6 +188,7 @@ static void exynos_dsi_mic_link_ready(struct samsung_dsim *dsim, bool ready)
+ 
+ static const struct samsung_dsim_host_ops exynos_dsi_exynos_host_ops = {
+ 	.mic_ready = exynos_dsi_mic_ready,
++	.mic_scanout_ready = exynos_dsi_mic_scanout_ready,
+ 	.mic_link_ready = exynos_dsi_mic_link_ready,
+ 	.register_host = exynos_dsi_register_host,
+ 	.unregister_host = exynos_dsi_unregister_host,
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fimd.c b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+index 805801d..b9d8d5a 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fimd.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+@@ -23,6 +23,7 @@
+ #include <drm/drm_blend.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_panel.h>
+ #include <drm/drm_vblank.h>
+ #include <drm/exynos_drm.h>
+ 
+@@ -589,6 +590,8 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
+ 		val |= VIDCON0_CLKVAL_F(ctx->clkdiv - 1) | VIDCON0_CLKDIR;
+ 
+ 	writel(val, ctx->regs + VIDCON0);
++	if (ctx->use_mic)
++		crtc->mic_scanout_ready = true;
+ }
+ 
+ static void fimd_win_set_bldeq(struct fimd_context *ctx, unsigned int win,
+@@ -943,8 +946,9 @@ static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	if (!ctx->suspended)
+ 		return;
+ 
+-	if (ctx->use_mic && (!crtc->mic_ready || !crtc->mic_dsi_ready)) {
+-		dev_err(ctx->dev, "MIC/DSI not ready; refusing scanout\n");
++	if (ctx->use_mic && (!crtc->mic_ready || !crtc->mic_dsi_ready ||
++			     !crtc->mic_panel || !crtc->mic_panel->prepared)) {
++		dev_err(ctx->dev, "MIC/DSI/panel not ready; refusing scanout\n");
+ 		return;
+ 	}
+ 
+@@ -966,6 +970,7 @@ static void fimd_atomic_disable(struct exynos_drm_crtc *crtc)
+ 	struct fimd_context *ctx = crtc->ctx;
+ 	int i;
+ 
++	crtc->mic_scanout_ready = false;
+ 	if (ctx->suspended)
+ 		return;
+ 
+diff --git a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+index 256e5f5..78e1cf1 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
+@@ -383,7 +383,7 @@ static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
+ 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+ 		MIPI_DSI_MODE_VIDEO_NO_HFP | MIPI_DSI_MODE_VIDEO_NO_HBP |
+ 		MIPI_DSI_MODE_NO_EOT_PACKET;
+-	dsi->hs_rate = 896000000;
++	/* The host uses exact vendor PMS; the physical lane rate is unverified. */
+ 	dsi->lp_rate = 16000000;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 	drm_panel_init(&ctx->panel, dev, &s6tnmr7_funcs, DRM_MODE_CONNECTOR_DSI);
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index ebefc2e..f12b28a 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -17,6 +17,7 @@
+ 
+ struct platform_device;
+ struct samsung_dsim;
++struct drm_panel;
+ 
+ #define DSIM_STATE_ENABLED		BIT(0)
+ #define DSIM_STATE_INITIALIZED		BIT(1)
+@@ -90,6 +91,7 @@ struct samsung_dsim_host_ops {
+ 	int (*attach)(struct samsung_dsim *dsim, struct mipi_dsi_device *device);
+ 	void (*detach)(struct samsung_dsim *dsim, struct mipi_dsi_device *device);
+ 	bool (*mic_ready)(struct samsung_dsim *dsim);
++	bool (*mic_scanout_ready)(struct samsung_dsim *dsim);
+ 	void (*mic_link_ready)(struct samsung_dsim *dsim, bool ready);
+ 	irqreturn_t (*te_irq_handler)(struct samsung_dsim *dsim);
+ };
+@@ -104,6 +106,7 @@ struct samsung_dsim {
+ 	struct mipi_dsi_host dsi_host;
+ 	struct drm_bridge bridge;
+ 	struct drm_bridge *out_bridge;
++	struct drm_panel *mic_panel;
+ 	struct device *dev;
+ 	struct drm_display_mode mode;
+ 

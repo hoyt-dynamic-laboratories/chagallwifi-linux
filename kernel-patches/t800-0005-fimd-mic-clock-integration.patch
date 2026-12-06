@@ -1,0 +1,657 @@
+diff --git a/drivers/clk/samsung/clk-exynos5420.c b/drivers/clk/samsung/clk-exynos5420.c
+index a9df4e6..25533f7 100644
+--- a/drivers/clk/samsung/clk-exynos5420.c
++++ b/drivers/clk/samsung/clk-exynos5420.c
+@@ -1234,6 +1234,12 @@ static const struct samsung_gate_clock exynos5x_disp_gate_clks[] __initconst = {
+ 			GATE_IP_DISP1, 8, 0, 0),
+ 	GATE(CLK_SMMU_MIXER, "smmu_mixer", "aclk200_disp1",
+ 			GATE_IP_DISP1, 9, 0, 0),
++	/* Keep these two 5420-only gates last; 5800 excludes them. */
++	/* Rate parents are unknown; consumers also hold FIMD bus/pixel clocks. */
++	GATE(CLK_DISP1_GATE10, "disp1_gate10", NULL, GATE_IP_DISP1, 10,
++	     CLK_IGNORE_UNUSED, 0),
++	GATE(CLK_DISP1_GATE11, "disp1_gate11", NULL, GATE_IP_DISP1, 11,
++	     CLK_IGNORE_UNUSED, 0),
+ };
+ 
+ static struct exynos5_subcmu_reg_dump exynos5x_disp_suspend_regs[] = {
+@@ -1337,6 +1343,17 @@ static const struct exynos5_subcmu_info exynos5x_disp_subcmu = {
+ 	.pd_name	= "DISP",
+ };
+ 
++/* The last two DISP gates are only documented on Exynos5420. */
++static const struct exynos5_subcmu_info exynos5800_disp_subcmu = {
++	.div_clks	= exynos5x_disp_div_clks,
++	.nr_div_clks	= ARRAY_SIZE(exynos5x_disp_div_clks),
++	.gate_clks	= exynos5x_disp_gate_clks,
++	.nr_gate_clks	= ARRAY_SIZE(exynos5x_disp_gate_clks) - 2,
++	.suspend_regs	= exynos5x_disp_suspend_regs,
++	.nr_suspend_regs = ARRAY_SIZE(exynos5x_disp_suspend_regs),
++	.pd_name	= "DISP",
++};
++
+ static const struct exynos5_subcmu_info exynos5x_gsc_subcmu = {
+ 	.div_clks	= exynos5x_gsc_div_clks,
+ 	.nr_div_clks	= ARRAY_SIZE(exynos5x_gsc_div_clks),
+@@ -1392,7 +1409,7 @@ static const struct exynos5_subcmu_info *exynos5x_subcmus[] = {
+ };
+ 
+ static const struct exynos5_subcmu_info *exynos5800_subcmus[] = {
+-	&exynos5x_disp_subcmu,
++	&exynos5800_disp_subcmu,
+ 	&exynos5x_gsc_subcmu,
+ 	&exynos5x_g3d_subcmu,
+ 	&exynos5x_mfc_subcmu,
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 691e17b..5a9620f 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -717,12 +717,13 @@ static inline u32 samsung_dsim_read(struct samsung_dsim *dsi, enum reg_idx idx)
+ 	return readl(dsi->reg_base + dsi->driver_data->reg_ofs[idx]);
+ }
+ 
+-static void samsung_dsim_wait_for_reset(struct samsung_dsim *dsi)
++static int samsung_dsim_wait_for_reset(struct samsung_dsim *dsi)
+ {
+ 	if (wait_for_completion_timeout(&dsi->completed, msecs_to_jiffies(300)))
+-		return;
++		return 0;
+ 
+ 	dev_err(dsi->dev, "timeout waiting for reset\n");
++	return -ETIMEDOUT;
+ }
+ 
+ static void samsung_dsim_reset(struct samsung_dsim *dsi)
+@@ -1658,6 +1659,7 @@ static void samsung_dsim_disable_irq(struct samsung_dsim *dsi)
+ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ {
+ 	const struct samsung_dsim_driver_data *driver_data = dsi->driver_data;
++	int ret;
+ 
+ 	if (dsi->state & DSIM_STATE_INITIALIZED)
+ 		return 0;
+@@ -1668,26 +1670,47 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ 	if (driver_data->reg_values[RESET_TYPE] == DSIM_FUNCRST)
+ 		samsung_dsim_enable_lane(dsi, BIT(dsi->lanes) - 1);
+ 
+-	samsung_dsim_enable_clock(dsi);
+-	if (driver_data->wait_for_reset)
+-		samsung_dsim_wait_for_reset(dsi);
++	ret = samsung_dsim_enable_clock(dsi);
++	if (ret && dsi->exynos5420_mic)
++		goto err_clock;
++	if (driver_data->wait_for_reset) {
++		ret = samsung_dsim_wait_for_reset(dsi);
++		if (ret && dsi->exynos5420_mic)
++			goto err_clock;
++	}
+ 	samsung_dsim_set_phy_ctrl(dsi);
+-	samsung_dsim_init_link(dsi);
++	ret = samsung_dsim_init_link(dsi);
++	if (ret && dsi->exynos5420_mic)
++		goto err_clock;
+ 
+ 	dsi->state |= DSIM_STATE_INITIALIZED;
+ 
+ 	return 0;
++
++err_clock:
++	samsung_dsim_disable_clock(dsi);
++	samsung_dsim_disable_irq(dsi);
++	return ret;
+ }
+ 
+ static void samsung_dsim_atomic_pre_enable(struct drm_bridge *bridge,
+ 					   struct drm_atomic_state *state)
+ {
+ 	struct samsung_dsim *dsi = bridge_to_dsi(bridge);
++	const struct samsung_dsim_host_ops *ops = dsi->plat_data->host_ops;
+ 	int ret;
+ 
+ 	if (dsi->state & DSIM_STATE_ENABLED)
+ 		return;
+ 
++	if (dsi->exynos5420_mic) {
++		ops->mic_link_ready(dsi, false);
++		if (!ops->mic_ready(dsi)) {
++			dev_err(dsi->dev, "MIC not ready; refusing DSI preparation\n");
++			return;
++		}
++	}
++
+ 	ret = pm_runtime_resume_and_get(dsi->dev);
+ 	if (ret < 0) {
+ 		dev_err(dsi->dev, "failed to enable DSI device.\n");
+@@ -1700,7 +1723,18 @@ static void samsung_dsim_atomic_pre_enable(struct drm_bridge *bridge,
+ 	 * For Exynos-DSIM the downstream bridge, or panel are expecting
+ 	 * the host initialization during DSI transfer.
+ 	 */
+-	if (!samsung_dsim_hw_is_exynos(dsi->plat_data->hw_type)) {
++	if (dsi->exynos5420_mic) {
++		ret = samsung_dsim_init(dsi);
++		if (ret) {
++			dev_err(dsi->dev, "MIC transport initialization failed: %d\n", ret);
++			dsi->state &= ~DSIM_STATE_ENABLED;
++			pm_runtime_put_sync(dsi->dev);
++			return;
++		}
++		samsung_dsim_set_5420_mic(dsi, true);
++		samsung_dsim_set_display_mode(dsi);
++		ops->mic_link_ready(dsi, true);
++	} else if (!samsung_dsim_hw_is_exynos(dsi->plat_data->hw_type)) {
+ 		ret = samsung_dsim_init(dsi);
+ 		if (ret)
+ 			return;
+@@ -1718,9 +1752,9 @@ static void samsung_dsim_atomic_enable(struct drm_bridge *bridge,
+ 			dev_err(dsi->dev, "MIC transport: DSI link not initialized\n");
+ 			return;
+ 		}
+-		samsung_dsim_set_5420_mic(dsi, true);
++	} else {
++		samsung_dsim_set_display_mode(dsi);
+ 	}
+-	samsung_dsim_set_display_mode(dsi);
+ 	samsung_dsim_set_display_enable(dsi, true);
+ 
+ 	dsi->state |= DSIM_STATE_VIDOUT_AVAILABLE;
+@@ -1735,8 +1769,6 @@ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+ 		return;
+ 
+ 	samsung_dsim_set_display_enable(dsi, false);
+-	if (dsi->exynos5420_mic && (dsi->state & DSIM_STATE_INITIALIZED))
+-		samsung_dsim_set_5420_mic(dsi, false);
+ 	dsi->state &= ~DSIM_STATE_VIDOUT_AVAILABLE;
+ }
+ 
+@@ -1745,6 +1777,13 @@ static void samsung_dsim_atomic_post_disable(struct drm_bridge *bridge,
+ {
+ 	struct samsung_dsim *dsi = bridge_to_dsi(bridge);
+ 
++	if (dsi->exynos5420_mic) {
++		if (!(dsi->state & DSIM_STATE_ENABLED))
++			return;
++		if (dsi->state & DSIM_STATE_INITIALIZED)
++			samsung_dsim_set_5420_mic(dsi, false);
++		dsi->plat_data->host_ops->mic_link_ready(dsi, false);
++	}
+ 	dsi->state &= ~DSIM_STATE_ENABLED;
+ 	pm_runtime_put_sync(dsi->dev);
+ }
+@@ -2127,7 +2166,10 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+ 
+ 	/* Experimental opt-in; no existing DT node selects this transport. */
+ 	dsi->exynos5420_mic = of_property_read_bool(node, "samsung,mic");
+-	if (dsi->exynos5420_mic && !dsi->plat_data->has_exynos5420_mic)
++	if (dsi->exynos5420_mic && (!dsi->plat_data->has_exynos5420_mic ||
++				   !dsi->plat_data->host_ops ||
++				   !dsi->plat_data->host_ops->mic_ready ||
++				   !dsi->plat_data->host_ops->mic_link_ready))
+ 		return -EINVAL;
+ 
+ 	ret = samsung_dsim_of_read_u32(node, "samsung,pll-clock-frequency",
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_drv.h b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+index 06c29ff..89cab08 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_drv.h
++++ b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+@@ -173,6 +173,9 @@ struct exynos_drm_crtc {
+ 	void				*ctx;
+ 	struct exynos_drm_clk		*pipe_clk;
+ 	bool				i80_mode : 1;
++	bool				mic_required;
++	bool				mic_ready;
++	bool				mic_dsi_ready;
+ };
+ 
+ static inline void exynos_drm_pipe_clk_enable(struct exynos_drm_crtc *crtc,
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_dsi.c b/drivers/gpu/drm/exynos/exynos_drm_dsi.c
+index 860bb94..f51ddbe 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_dsi.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_dsi.c
+@@ -20,6 +20,7 @@
+ 
+ struct exynos_dsi {
+ 	struct drm_encoder encoder;
++	struct exynos_drm_crtc *mic_crtc;
+ };
+ 
+ static irqreturn_t exynos_dsi_te_irq_handler(struct samsung_dsim *dsim)
+@@ -39,11 +40,14 @@ static int exynos_dsi_host_attach(struct samsung_dsim *dsim,
+ 	struct exynos_dsi *dsi = dsim->priv;
+ 	struct drm_encoder *encoder = &dsi->encoder;
+ 	struct drm_device *drm = encoder->dev;
++	int ret;
+ 
+-	drm_bridge_attach(encoder, &dsim->bridge,
++	ret = drm_bridge_attach(encoder, &dsim->bridge,
+ 			  list_first_entry_or_null(&encoder->bridge_chain,
+ 						   struct drm_bridge,
+ 						   chain_node), 0);
++	if (ret && dsim->exynos5420_mic)
++		return ret;
+ 
+ 	mutex_lock(&drm->mode_config.mutex);
+ 
+@@ -77,24 +81,59 @@ static int exynos_dsi_bind(struct device *dev, struct device *master, void *data
+ 	struct exynos_dsi *dsi = dsim->priv;
+ 	struct drm_encoder *encoder = &dsi->encoder;
+ 	struct drm_device *drm_dev = data;
++	struct exynos_drm_crtc *crtc;
+ 	int ret;
+ 
+-	drm_simple_encoder_init(drm_dev, encoder, DRM_MODE_ENCODER_TMDS);
++	ret = drm_simple_encoder_init(drm_dev, encoder, DRM_MODE_ENCODER_TMDS);
++	if (ret)
++		return ret;
+ 
+ 	ret = exynos_drm_set_possible_crtcs(encoder, EXYNOS_DISPLAY_TYPE_LCD);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	crtc = exynos_drm_crtc_get_by_type(drm_dev, EXYNOS_DISPLAY_TYPE_LCD);
++	if (IS_ERR(crtc))
++		return PTR_ERR(crtc);
++	if (crtc->mic_required != dsim->exynos5420_mic)
++		return dev_err_probe(dev, -EINVAL, "FIMD/DSI MIC opt-in mismatch\n");
++
++	if (dsim->exynos5420_mic) {
++		struct device_node *node;
++		struct drm_bridge *mic;
++
++		if (!IS_ENABLED(CONFIG_DRM_EXYNOS_MIC))
++			return -EINVAL;
++		node = of_parse_phandle(dev->of_node, "samsung,mic", 0);
++		if (!node)
++			return -EINVAL;
++		if (!of_device_is_compatible(node, "samsung,exynos5420-mic") ||
++		    !of_device_is_available(node)) {
++			of_node_put(node);
++			return -EINVAL;
++		}
++		mic = of_drm_find_bridge(node);
++		of_node_put(node);
++		if (!mic)
++			return -EPROBE_DEFER;
++		ret = drm_bridge_attach(encoder, mic, NULL, 0);
++		if (ret)
++			return ret;
++		dsi->mic_crtc = crtc;
++	}
++
+ 	return mipi_dsi_host_register(&dsim->dsi_host);
+ }
+ 
+ static void exynos_dsi_unbind(struct device *dev, struct device *master, void *data)
+ {
+ 	struct samsung_dsim *dsim = dev_get_drvdata(dev);
++	struct exynos_dsi *dsi = dsim->priv;
+ 
+ 	dsim->bridge.funcs->atomic_disable(&dsim->bridge, NULL);
+ 
+ 	mipi_dsi_host_unregister(&dsim->dsi_host);
++	dsi->mic_crtc = NULL;
+ }
+ 
+ static const struct component_ops exynos_dsi_component_ops = {
+@@ -121,7 +160,24 @@ static void exynos_dsi_unregister_host(struct samsung_dsim *dsim)
+ 	component_del(dsim->dev, &exynos_dsi_component_ops);
+ }
+ 
++static bool exynos_dsi_mic_ready(struct samsung_dsim *dsim)
++{
++	struct exynos_dsi *dsi = dsim->priv;
++
++	return dsi->mic_crtc && dsi->mic_crtc->mic_ready;
++}
++
++static void exynos_dsi_mic_link_ready(struct samsung_dsim *dsim, bool ready)
++{
++	struct exynos_dsi *dsi = dsim->priv;
++
++	if (dsi->mic_crtc)
++		dsi->mic_crtc->mic_dsi_ready = ready;
++}
++
+ static const struct samsung_dsim_host_ops exynos_dsi_exynos_host_ops = {
++	.mic_ready = exynos_dsi_mic_ready,
++	.mic_link_ready = exynos_dsi_mic_link_ready,
+ 	.register_host = exynos_dsi_register_host,
+ 	.unregister_host = exynos_dsi_unregister_host,
+ 	.attach = exynos_dsi_host_attach,
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fimd.c b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+index 205c238..805801d 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fimd.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fimd.c
+@@ -186,6 +186,7 @@ struct fimd_context {
+ 	u32				vidout_con;
+ 	u32				i80ifcon;
+ 	bool				i80_if;
++	bool				use_mic;
+ 	bool				suspended;
+ 	bool				dp_clk_enabled;
+ 	wait_queue_head_t		wait_vsync_queue;
+@@ -554,10 +555,8 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
+ 		return;
+ 	}
+ 
+-	/* TODO: When MIC is enabled for display path, the lcdblk_mic_bypass
+-	 * bit should be cleared.
+-	 */
+-	if (driver_data->has_mic_bypass && ctx->sysreg &&
++	/* The MIC bridge owns its bypass bit for compressed output. */
++	if (!ctx->use_mic && driver_data->has_mic_bypass && ctx->sysreg &&
+ 	    regmap_update_bits(ctx->sysreg,
+ 				driver_data->lcdblk_offset,
+ 				0x1 << driver_data->lcdblk_mic_bypass_shift,
+@@ -944,12 +943,16 @@ static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	if (!ctx->suspended)
+ 		return;
+ 
+-	ctx->suspended = false;
++	if (ctx->use_mic && (!crtc->mic_ready || !crtc->mic_dsi_ready)) {
++		dev_err(ctx->dev, "MIC/DSI not ready; refusing scanout\n");
++		return;
++	}
+ 
+ 	if (pm_runtime_resume_and_get(ctx->dev) < 0) {
+ 		dev_warn(ctx->dev, "failed to enable FIMD device.\n");
+ 		return;
+ 	}
++	ctx->suspended = false;
+ 
+ 	/* if vblank was enabled status, enable it again. */
+ 	if (test_and_clear_bit(0, &ctx->irq_flags))
+@@ -1141,6 +1144,7 @@ static int fimd_bind(struct device *dev, struct device *master, void *data)
+ 			EXYNOS_DISPLAY_TYPE_LCD, &fimd_crtc_ops, ctx);
+ 	if (IS_ERR(ctx->crtc))
+ 		return PTR_ERR(ctx->crtc);
++	ctx->crtc->mic_required = ctx->use_mic;
+ 
+ 	if (ctx->driver_data->has_dp_clk) {
+ 		ctx->dp_clk.enable = fimd_dp_clock_enable;
+@@ -1196,6 +1200,10 @@ static int fimd_probe(struct platform_device *pdev)
+ 	ctx->dev = dev;
+ 	ctx->suspended = true;
+ 	ctx->driver_data = of_device_get_match_data(dev);
++	ctx->use_mic = of_property_read_bool(dev->of_node, "samsung,mic");
++	if (ctx->use_mic && (!ctx->driver_data->has_mic_bypass ||
++			     !IS_ENABLED(CONFIG_DRM_EXYNOS_MIC)))
++		return -EINVAL;
+ 
+ 	if (of_property_read_bool(dev->of_node, "samsung,invert-vden"))
+ 		ctx->vidcon1 |= VIDCON1_INV_VDEN;
+@@ -1232,10 +1240,14 @@ static int fimd_probe(struct platform_device *pdev)
+ 		ctx->i80ifcon |= LCD_WR_HOLD(val);
+ 	}
+ 	of_node_put(i80_if_timings);
++	if (ctx->use_mic && ctx->i80_if)
++		return -EINVAL;
+ 
+ 	ctx->sysreg = syscon_regmap_lookup_by_phandle(dev->of_node,
+ 							"samsung,sysreg");
+ 	if (IS_ERR(ctx->sysreg)) {
++		if (ctx->use_mic)
++			return PTR_ERR(ctx->sysreg);
+ 		dev_warn(dev, "failed to get system register.\n");
+ 		ctx->sysreg = NULL;
+ 	}
+@@ -1324,6 +1336,7 @@ static int exynos_fimd_resume(struct device *dev)
+ 		DRM_DEV_ERROR(dev,
+ 			      "Failed to prepare_enable the lcd clk [%d]\n",
+ 			      ret);
++		clk_disable_unprepare(ctx->bus_clk);
+ 		return ret;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_mic.c b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+index 101d6a5..f0cd107 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_mic.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_mic.c
+@@ -94,14 +94,19 @@
+ #define MIC_BS_SIZE_2D(x)	((x) & 0x3fff)
+ 
+ static const char *const clk_names[] = { "pclk_mic0", "sclk_rgb_vclk_to_mic0" };
+-#define NUM_CLKS		ARRAY_SIZE(clk_names)
++static const char *const clk_names_5420[] = {
++	"fimd", "sclk_fimd", "disp1-gate10", "disp1-gate11",
++};
++#define NUM_CLKS_MAX	ARRAY_SIZE(clk_names_5420)
+ static DEFINE_MUTEX(mic_mutex);
+ 
+ struct exynos_mic {
+ 	struct device *dev;
+ 	void __iomem *reg;
+ 	struct regmap *sysreg;
+-	struct clk *clks[NUM_CLKS];
++	struct clk *clks[NUM_CLKS_MAX];
++	int num_clks;
++	struct exynos_drm_crtc *crtc;
+ 
+ 	bool is_exynos5420;
+ 	bool i80_mode;
+@@ -111,7 +116,7 @@ struct exynos_mic {
+ 	bool enabled;
+ };
+ 
+-static void mic_set_path(struct exynos_mic *mic, bool enable)
++static int mic_set_path(struct exynos_mic *mic, bool enable)
+ {
+ 	int ret;
+ 	unsigned int val;
+@@ -122,14 +127,14 @@ static void mic_set_path(struct exynos_mic *mic, bool enable)
+ 					 enable ? 0 : EXYNOS5420_MIC_BYPASS);
+ 		if (ret)
+ 			DRM_DEV_ERROR(mic->dev, "mic: Failed to select path\n");
+-		return;
++		return ret;
+ 	}
+ 
+ 	ret = regmap_read(mic->sysreg, DSD_CFG_MUX, &val);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(mic->dev,
+ 			      "mic: Failed to read system register\n");
+-		return;
++		return ret;
+ 	}
+ 
+ 	if (enable) {
+@@ -145,7 +150,8 @@ static void mic_set_path(struct exynos_mic *mic, bool enable)
+ 	ret = regmap_write(mic->sysreg, DSD_CFG_MUX, val);
+ 	if (ret)
+ 		DRM_DEV_ERROR(mic->dev,
+-			      "mic: Failed to read system register\n");
++			      "mic: Failed to write system register\n");
++	return ret;
+ }
+ 
+ static int mic_sw_reset(struct exynos_mic *mic)
+@@ -277,6 +283,10 @@ static void mic_post_disable(struct drm_bridge *bridge)
+ 	if (!mic->enabled)
+ 		goto already_disabled;
+ 
++	if (mic->is_exynos5420) {
++		mic->crtc->mic_ready = false;
++		mic_set_reg_on(mic, false);
++	}
+ 	mic_set_path(mic, 0);
+ 
+ 	pm_runtime_put(mic->dev);
+@@ -293,7 +303,8 @@ static void mic_mode_set(struct drm_bridge *bridge,
+ 	struct exynos_mic *mic = bridge->driver_private;
+ 
+ 	mutex_lock(&mic_mutex);
+-	drm_display_mode_to_videomode(mode, &mic->vm);
++	drm_display_mode_to_videomode(mic->is_exynos5420 ? adjusted_mode : mode,
++				      &mic->vm);
+ 	mic->i80_mode = to_exynos_crtc(bridge->encoder->crtc)->i80_mode;
+ 	mutex_unlock(&mic_mutex);
+ }
+@@ -312,10 +323,14 @@ static void mic_pre_enable(struct drm_bridge *bridge)
+ 	}
+ 
+ 	ret = pm_runtime_resume_and_get(mic->dev);
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_err(mic->dev, "MIC runtime resume failed: %d\n", ret);
+ 		goto unlock;
++	}
+ 
+-	mic_set_path(mic, 1);
++	ret = mic_set_path(mic, true);
++	if (ret && mic->is_exynos5420)
++		goto turn_off;
+ 
+ 	ret = mic_sw_reset(mic);
+ 	if (ret) {
+@@ -329,6 +344,8 @@ static void mic_pre_enable(struct drm_bridge *bridge)
+ 	mic_set_output_timing(mic);
+ 	mic_set_reg_on(mic, 1);
+ 	mic->enabled = 1;
++	if (mic->is_exynos5420)
++		mic->crtc->mic_ready = true;
+ 	mutex_unlock(&mic_mutex);
+ 
+ 	return;
+@@ -341,7 +358,23 @@ unlock:
+ 	mutex_unlock(&mic_mutex);
+ }
+ 
++/* Set the exact LCD CRTC when the DSI encoder attaches this bridge. */
++static int mic_attach(struct drm_bridge *bridge, struct drm_encoder *encoder,
++		      enum drm_bridge_attach_flags flags)
++{
++	struct exynos_mic *mic = bridge->driver_private;
++
++	if (!mic->is_exynos5420)
++		return 0;
++	mic->crtc = exynos_drm_crtc_get_by_type(encoder->dev,
++					       EXYNOS_DISPLAY_TYPE_LCD);
++	if (IS_ERR(mic->crtc))
++		return PTR_ERR(mic->crtc);
++	return 0;
++}
++
+ static const struct drm_bridge_funcs mic_bridge_funcs = {
++	.attach = mic_attach,
+ 	.post_disable = mic_post_disable,
+ 	.mode_set = mic_mode_set,
+ 	.pre_enable = mic_pre_enable,
+@@ -356,6 +389,12 @@ static int exynos_mic_bind(struct device *dev, struct device *master,
+ 						       EXYNOS_DISPLAY_TYPE_LCD);
+ 	struct drm_encoder *e, *encoder = NULL;
+ 
++	/* The 5420 DSI bind attaches MIC explicitly before host registration. */
++	if (mic->is_exynos5420)
++		return 0;
++	if (IS_ERR(crtc))
++		return PTR_ERR(crtc);
++
+ 	drm_for_each_encoder(e, drm_dev)
+ 		if (e->possible_crtcs == drm_crtc_mask(&crtc->base))
+ 			encoder = e;
+@@ -372,6 +411,11 @@ static void exynos_mic_unbind(struct device *dev, struct device *master,
+ {
+ 	struct exynos_mic *mic = dev_get_drvdata(dev);
+ 
++	if (mic->is_exynos5420) {
++		mic_post_disable(&mic->bridge);
++		return;
++	}
++
+ 	mutex_lock(&mic_mutex);
+ 	if (!mic->enabled)
+ 		goto already_disabled;
+@@ -392,7 +436,7 @@ static int exynos_mic_suspend(struct device *dev)
+ 	struct exynos_mic *mic = dev_get_drvdata(dev);
+ 	int i;
+ 
+-	for (i = NUM_CLKS - 1; i > -1; i--)
++	for (i = mic->num_clks - 1; i > -1; i--)
+ 		clk_disable_unprepare(mic->clks[i]);
+ 
+ 	return 0;
+@@ -401,13 +445,14 @@ static int exynos_mic_suspend(struct device *dev)
+ static int exynos_mic_resume(struct device *dev)
+ {
+ 	struct exynos_mic *mic = dev_get_drvdata(dev);
++	const char *const *names = mic->is_exynos5420 ? clk_names_5420 : clk_names;
+ 	int ret, i;
+ 
+-	for (i = 0; i < NUM_CLKS; i++) {
++	for (i = 0; i < mic->num_clks; i++) {
+ 		ret = clk_prepare_enable(mic->clks[i]);
+ 		if (ret < 0) {
+ 			DRM_DEV_ERROR(dev, "Failed to enable clock (%s)\n",
+-				      clk_names[i]);
++				      names[i]);
+ 			while (--i > -1)
+ 				clk_disable_unprepare(mic->clks[i]);
+ 			return ret;
+@@ -424,6 +469,7 @@ static int exynos_mic_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct exynos_mic *mic;
+ 	struct resource res;
++	const char *const *names;
+ 	int ret, i;
+ 
+ 	mic = devm_drm_bridge_alloc(dev, struct exynos_mic, bridge, &mic_bridge_funcs);
+@@ -458,11 +504,14 @@ static int exynos_mic_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 
+-	for (i = 0; i < NUM_CLKS; i++) {
+-		mic->clks[i] = devm_clk_get(dev, clk_names[i]);
++	names = mic->is_exynos5420 ? clk_names_5420 : clk_names;
++	mic->num_clks = mic->is_exynos5420 ? ARRAY_SIZE(clk_names_5420) :
++					   ARRAY_SIZE(clk_names);
++	for (i = 0; i < mic->num_clks; i++) {
++		mic->clks[i] = devm_clk_get(dev, names[i]);
+ 		if (IS_ERR(mic->clks[i])) {
+ 			DRM_DEV_ERROR(dev, "mic: Failed to get clock (%s)\n",
+-				      clk_names[i]);
++				      names[i]);
+ 			ret = PTR_ERR(mic->clks[i]);
+ 			goto err;
+ 		}
+@@ -471,6 +520,7 @@ static int exynos_mic_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, mic);
+ 
+ 	mic->bridge.of_node = dev->of_node;
++	mic->bridge.driver_private = mic;
+ 
+ 	ret = devm_drm_bridge_add(dev, &mic->bridge);
+ 	if (ret)
+@@ -500,6 +550,7 @@ static void exynos_mic_remove(struct platform_device *pdev)
+ 
+ static const struct of_device_id exynos_mic_of_match[] = {
+ 	{ .compatible = "samsung,exynos5433-mic" },
++	{ .compatible = "samsung,exynos5420-mic" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, exynos_mic_of_match);
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 174c518..ebefc2e 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -89,6 +89,8 @@ struct samsung_dsim_host_ops {
+ 	void (*unregister_host)(struct samsung_dsim *dsim);
+ 	int (*attach)(struct samsung_dsim *dsim, struct mipi_dsi_device *device);
+ 	void (*detach)(struct samsung_dsim *dsim, struct mipi_dsi_device *device);
++	bool (*mic_ready)(struct samsung_dsim *dsim);
++	void (*mic_link_ready)(struct samsung_dsim *dsim, bool ready);
+ 	irqreturn_t (*te_irq_handler)(struct samsung_dsim *dsim);
+ };
+ 
+diff --git a/include/dt-bindings/clock/exynos5420.h b/include/dt-bindings/clock/exynos5420.h
+index 73e8252..8c682f1 100644
+--- a/include/dt-bindings/clock/exynos5420.h
++++ b/include/dt-bindings/clock/exynos5420.h
+@@ -144,6 +144,9 @@
+ #define CLK_FIMD1		421
+ #define CLK_SMMU_FIMD1M0	422
+ #define CLK_SMMU_FIMD1M1	423
++/* Downstream LCD gate group; individual signal identities unverified. */
++#define CLK_DISP1_GATE10	424
++#define CLK_DISP1_GATE11	425
+ #define CLK_ACLK166		430
+ #define CLK_MIXER		431
+ #define CLK_ACLK266		440
