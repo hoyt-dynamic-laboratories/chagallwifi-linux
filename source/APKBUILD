@@ -1,0 +1,110 @@
+# Kernel config based on: arch/arm/configs/exynos_defconfig
+# and Hardkernel's odroidxu4_defconfig
+maintainer="Henrik Grimler <henrik@grimler.se>"
+pkgname=linux-postmarketos-exynos5
+pkgver=6.18.63
+pkgrel=3
+pkgdesc="Mainline kernel fork for Samsung Exynos5 devices"
+arch="armv7"
+_carch="arm"
+_flavor="${pkgname#linux-}"
+url="https://gitlab.com/exynos5-mainline/linux"
+license="GPL-2.0-only"
+# To keep boot.img small the following options are deliberately not
+# enabled in the kernel config:
+#  - MODULE_COMPRESS_ZSTD
+#  - DEBUG_INFO_BTF
+#  - DEBUG_INFO_BTF_MODULES
+#  - DEBUG_INFO_DWARF5
+# and bpf has been left out of CONFIG_LSM.
+options="!strip !check !tracedeps
+	pmb:cross-native
+	pmb:kconfigcheck-community
+"
+makedepends="
+	bison
+	clang
+	elfutils-dev
+	findutils
+	flex
+	linux-headers
+	lld
+	llvm
+	openssl-dev
+	pahole
+	perl
+	postmarketos-installkernel
+	python3
+	xz
+	zstd
+"
+
+# Source
+_config="config-$_flavor.$arch"
+case $pkgver in
+	*.*.*)	_kernver=${pkgver%.0};;
+	*.*)	_kernver=$pkgver;;
+esac
+_tag="v${pkgver//_/-}-exynos5-lts"
+source="
+	$pkgname-$_tag.tar.bz2::$url/-/archive/$_tag/linux-$_tag.tar.bz2
+	$_config
+
+	t800-0001-mic-preparation.patch
+	t800-0002-dsi-mic-preparation.patch
+	t800-0003-s6tnmr7-dimming-preparation.patch
+	t800-0004-s6tnmr7-panel-preparation.patch
+	t800-0005-fimd-mic-clock-integration.patch
+	t800-0006-chagall-dt-preparation.patch
+	t800-0007-integrated-audit.patch
+	t800-0008-pll-lock-timing.patch
+	t800-0009-chagall-bringup.patch
+	t800-0010-mic-modeset-order.patch
+"
+builddir="$srcdir/linux-$_tag"
+
+prepare() {
+	default_prepare
+	cp "$srcdir/config-$_flavor.$CARCH" .config
+}
+
+build() {
+	unset LDFLAGS
+	make ARCH="$_carch" LLVM=1 \
+		KBUILD_BUILD_VERSION="$((pkgrel + 1 ))-postmarketOS"
+}
+
+package() {
+	# T800 experimental display port: reject silently dropped Kconfig options.
+	grep -qx "CONFIG_DRM_EXYNOS_FIMD=y" "$builddir/.config" || return 1
+	grep -qx "CONFIG_DRM_EXYNOS_DSI=y" "$builddir/.config" || return 1
+	grep -qx "CONFIG_DRM_EXYNOS_MIC=y" "$builddir/.config" || return 1
+	grep -qx "CONFIG_DRM_PANEL_SAMSUNG_S6TNMR7=m" "$builddir/.config" || return 1
+	mkdir -p "$pkgdir"/boot
+	make zinstall modules_install dtbs_install \
+		ARCH="$_carch" \
+		LLVM=1 \
+		INSTALL_PATH="$pkgdir"/boot \
+		INSTALL_MOD_PATH="$pkgdir"/usr \
+		INSTALL_MOD_STRIP=1 \
+		INSTALL_DTBS_PATH="$pkgdir"/boot/dtbs
+	rm "$pkgdir"/usr/lib/modules/*/build
+
+	install -D "$builddir"/include/config/kernel.release \
+		"$pkgdir"/usr/share/kernel/$_flavor/kernel.release
+}
+
+sha512sums="
+0952012c1a034ce32082475c44948bfa3f286ac57af513a3f03861bf474fd1b8ce3542deff999b65121cc16d2713d2232ca02328ab263386942752b9d3949983  linux-postmarketos-exynos5-v6.18.63-exynos5-lts.tar.bz2
+a55127f845be168f7c6406bbb289a6df4bde0f16af664c3b5e597541e8b9fb2badb2ad8ba220599255149e08fe252c9f6045d2f407dd56871e7d6fe7d0ba1612  config-postmarketos-exynos5.armv7
+6c046170bcc70937ad35654178fe59356327f052f83bbc7d1b7373d0c9e19a90df1d2a1c7d5a4f10428c7d079054d965f4c428009c336b7dc10dba8684f5bf9d  t800-0001-mic-preparation.patch
+e3de9d72226c85e51710eb1e009cb0e060e918ed9b1374b5ac541ab91477ffa4ee7ffebcee88d9a3a6d871653a521ff0c637cc9eb2e4c0fb6b85a858bf74b765  t800-0002-dsi-mic-preparation.patch
+ca399c902eb26e4cfdf3ac70c0cd2f02ff415c73ea1fdebec0a896e28823bb56b68f10312aefea6a749dca4be6228c23a321291191ed113353f630f9a23a120b  t800-0003-s6tnmr7-dimming-preparation.patch
+ec0ee49446c6c00b122181a4b66526d8243dcdc29e606595e3721725a52c04157dc401faf8df9d0ff441bf044abbc53e4e14e726573800094b0313ec6bc51f51  t800-0004-s6tnmr7-panel-preparation.patch
+611654fc8eaf9bcbfd309f7961ef2f78c1793c839c9587219d576ecb04dcd3f4fe00723d35d14b99eaf0180c1a5c622c46fa8ac36b5d2dd99b97be16caffa5a0  t800-0005-fimd-mic-clock-integration.patch
+b811d71c3703e3d2567dab2632fbc94cb9b4f770f76f2cb6a4e429acb1c588fb6938ab5866faf43c302f9e807ab272e0a0936766487cb4b8aa3c07346e4c7eab  t800-0006-chagall-dt-preparation.patch
+8f3c4aab137afb06e67383fc6c05807bcefa274965b3c091a8ec5fd3c3bc72147c26fb57142c88e3512cefc61795d14ff5f835af627bd2e35376b748f664020d  t800-0007-integrated-audit.patch
+bca0740767224f904db6a9bed026ff42ffc0b3f18dac01b32ac55a00d109290a0e3dad553b7429e5c7e5fda00c90c43c8240f7734213dbc472b1fc9cbb3b2038  t800-0008-pll-lock-timing.patch
+bf087d68a3ba539224b96eb06b5be810cd1ba75fdeb0862508b1fecb12a4d1064c512516b6e3655f7caed7ba177b5048ebcf3cd2637f15cb1f9698d8aa25f5ae  t800-0009-chagall-bringup.patch
+86ee7f047a47f4a2262d25a7732737ea4a5da350e36e33e8d32553f3ff7857c73a215c77b657acaa55a6f616515082dc505265e372db96d44fc6056e5451c205  t800-0010-mic-modeset-order.patch
+"

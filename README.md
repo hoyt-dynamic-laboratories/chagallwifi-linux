@@ -5,9 +5,10 @@
 |                                   o                                   |
 | ,-----=~------------------------------------------------------------. |
 | |                                                                   | |
-| |    *           SAMSUNG Galaxy Tab S (10.5) SM-T800                | |
-| |                      _.-~ chagallwifi ~-._                        | |
-| |                                                          *        | |
+| |     *                _.-~ chagallwifi ~-._                        | |
+| |                                                                   | |
+| |                SAMSUNG Galaxy Tab S (10.5) SM-T800        *       | |
+| |                                                                   | |
 | |                    <<< LINUX DEVELOPMENT >>>                      | |
 | |                                                                   | |
 | |                                                                   | |
@@ -33,7 +34,7 @@
 ## What is this?
 **Experimental Development Pre-alpha**
 
-The objective is to make Samsung Galaxy Tab S (10.5) SM-T800 "chagallwifi" an OLED picture frame that can retrieve media from a media server using a Linux install.
+The objective is to make Samsung Galaxy Tab S (10.5) SM-T800 "chagallwifi" an OLED picture frame that can retrieve media from a server using a Linux install.
 
 A used Samsung AMOLED panel is much nicer than similarly priced consumer picture frames.
 
@@ -47,24 +48,43 @@ A native Linux kernel and console have been successfully brought up on the devic
 | Board | `chagallwifi` |
 | Operating System | postmarketOS (Alpine Linux) |
 | OS Channel | `edge` |
-| Kernel | Linux 6.18.63 (`postmarketos-exynos5`) |
-| Kernel Status | EXPERIMENTAL — custom-patched Linux 6.18.63 build; may be unstable.|
+| Kernel | `6.18.63-postmarketos-exynos5` |
+| Kernel source | Exynos5 mainline fork, tag `v6.18.63-exynos5-lts` |
+| Kernel package | `linux-postmarketos-exynos5-6.18.63-r3.apk` |
+| Kernel Status | Experimental custom build |
 | SoC | Samsung Exynos 5420 |
 | Architecture | ARMv7 |
 | Display | 10.5-inch Super AMOLED |
 | Panel | Samsung S6TNMR7 |
 | Native Resolution | 2560 × 1600 |
 | Root Filesystem | ext4 |
-| Storage | microSD |
+| Root filesystem storage | microSD |
+| Boot image storage | Internal eMMC `BOOT` partition |
 | Init System | OpenRC |
 | Wireless Backend | `wpa_supplicant` |
 | Development Interface | USB gadget networking / SSH |
 | Display Status | Native Linux console operational |
 | Wi-Fi Status | Configuration pending |
 
+## Development artifacts
+
+| Location | Contents |
+|---|---|
+| GitHub Release assets | Original r3 kernel APK, unpatched Exynos5 source archive (`mainline.tar.bz2`) and their `SHA256SUMS` |
+| `kernel/` | Compiled kernel, resolved configuration, symbol map and Chagall DTB |
+| `source/` | Kernel recipe, input configuration, device package and ten kernel patches |
+| `BUILD-SUMMARY.md` | Build environment, source provenance and build log details |
+| `SHA256SUMS` | SHA-256 checksums for the development files |
+
+Download the APK, `mainline.tar.bz2` and `SHA256SUMS` from the same GitHub Release into one directory. Run `sha256sum -c SHA256SUMS` there. For a build using the downloaded archive, copy it into the recipe’s source cache as `linux-postmarketos-exynos5-v6.18.63-exynos5-lts.tar.bz2`. Copy the ten patches from `source/patches/` alongside the kernel `APKBUILD` in the build workspace.
+
+Each installation generates its own boot image and initramfs. The recipe’s input configuration is in `source/`, and the final kernel configuration is in `kernel/config`.
+
+The saved pmbootstrap log covers r2 and r3.
+
 ## 01 Initial postmarketOS build
 
-**24/11/26**
+**2026-11-24**
 
 `pmbootstrap init` configuration:
 
@@ -101,11 +121,9 @@ Inspected `deviceinfo` values:
 - Kernel partition: `BOOT`
 - Samsung boot-image offsets and page-size configuration.
 
-This established a reproducible, device-specific build target.
-
 ## 02 Installation and flashing
 
-**24/11/26**
+**2026-11-24**
 
 ### 02.1 Initial Heimdall/eMMC flashing attempts
 
@@ -131,7 +149,7 @@ The tablet remained in Download Mode. Deployment moved to removable storage.
 
 ### 02.2 microSD installation
 
-Installation command:
+On the build host, the target microSD card was `/dev/sdb`.
 
 ```sh
 pmbootstrap install --sdcard=/dev/sdb
@@ -141,9 +159,9 @@ Target card and partition layout:
 
 | Device | Size |
 |---|---:|
-| `/dev/sdb` | 29.1 GB |
-| `/dev/sdb1` | 487 MB |
-| `/dev/sdb2` | 28.6 GB |
+| `/dev/sdb` | 29.1 GiB |
+| `/dev/sdb1` | 487 MiB |
+| `/dev/sdb2` | 28.6 GiB |
 
 An initial installation attempt failed during filesystem creation:
 
@@ -155,11 +173,11 @@ while trying to determine filesystem size
 
 Although `lsblk` detected the card, the expected `pmbootstrap` install device was unavailable. A subsequent SD installation succeeded.
 
-`pmbootstrap export` produced the boot image, kernel and root filesystem artifacts required for deployment.
+The SD installation wrote the root filesystem directly to the card. `pmbootstrap export` supplied the boot files. To export a separate root filesystem image, pmbootstrap requires an installation without the disk parameter.
 
 ## 03 Linux boot and remote access
 
-**25/11/26**
+**2026-11-25**
 
 First successful boot configuration:
 
@@ -169,12 +187,12 @@ First successful boot configuration:
 | Architecture | ARMv7 |
 | Root device | `/dev/mmcblk2p2` |
 | Root filesystem | ext4 |
-| Storage | 29.1 GB microSD |
+| Storage | 29.1 GiB microSD |
 | Init system | OpenRC |
 
-Internal eMMC was detected but remained unmounted.
+The tablet loaded its boot image from the internal eMMC `BOOT` partition and mounted its root filesystem from microSD. The filesystem listing showed no eMMC mounts.
 
-USB gadget networking used the recorded placeholders `x.x.x.1` and `x.x.x.2`; ping succeeded.
+Ping succeeded over USB gadget networking. In the SSH example below, replace `x.x.x.1` with the tablet’s USB address.
 
 SSH initially refused connections. The tablet was running OpenSSH 10.6. This diagnostic invocation reached authentication:
 
@@ -197,7 +215,7 @@ Established capabilities:
 
 ## 04 Display investigation
 
-**25/11/26**
+**2026-11-25**
 
 ### 04.1 Initial display state
 
@@ -210,7 +228,7 @@ Linux booted without native display output. Device-tree inspection showed:
 /soc/dsi@14500000        disabled
 ```
 
-Also absent:
+Display diagnostics:
 
 - No `/dev/fb*` device.
 - No backlight class device.
@@ -224,13 +242,11 @@ exynos-drm:
 [drm] Cannot find any crtc or sizes
 ```
 
-The device tree left the display pipeline disabled; these observations did not establish a panel hardware fault.
-
 ### 04.2 Vendor-source reverse engineering
 
 The Samsung/LineageOS 18.1 Chagall kernel source served as the hardware reference.
 
-Reference repository directory:
+Reference checkout directory:
 
 ```text
 ~/t800-dev/samsung-kernel/
@@ -242,8 +258,6 @@ Relevant source files:
 arch/arm/mach-exynos/board-chagall-display.c
 arch/arm/configs/lineageos_chagallwifi_defconfig
 ```
-
-Reference only; not the deployment kernel.
 
 The vendor implementation established the display topology:
 
@@ -298,8 +312,6 @@ CONFIG_FB_EXYNOS_FIMD_V8=y
 CONFIG_LCD_MIPI_S6TNMR7=y
 ```
 
-The vendor tree supplied the board-specific reference for the complete display path.
-
 ## 05 Kernel patch development - Linux kernel version 6.18.63
 
 **Development date: 25 November 2026 onward**
@@ -317,6 +329,7 @@ drivers/gpu/drm/exynos/exynos_drm_mic.c
 
 Implementation:
 
+- Extended the MIC Kconfig dependency from `DRM_EXYNOS5433_DECON` to `DRM_EXYNOS5433_DECON || DRM_EXYNOS_FIMD`.
 - Added Exynos5420-specific MIC identification.
 - Added the legacy Exynos5420 system-register routing path.
 - Added Chagall-specific output timing calculations.
@@ -358,8 +371,6 @@ Initial supported mode:
 | Mode | Video burst |
 | Escape clock | 16 MHz |
 
-This limited bring-up to the native mode and avoided unvalidated mode generality.
-
 ### Patch 0003 S6TNMR7 dimming preparation
 
 **File:** `t800-0003-s6tnmr7-dimming-preparation.patch`
@@ -387,9 +398,7 @@ Added panel-specific dimming support:
 - Temperature settings.
 - ACL settings.
 
-The code reproduces Samsung calibration and brightness programming rather than issuing arbitrary display commands.
-
-**Validation boundary:** This patch establishes the dimming implementation. It does not establish that all brightness levels or automatic-brightness behavior were validated on the physical tablet.
+The driver uses Samsung’s calibration tables and brightness programming.
 
 ### Patch 0004 Native panel driver
 
@@ -401,7 +410,7 @@ The code reproduces Samsung calibration and brightness programming rather than i
  drivers/gpu/drm/panel/panel-samsung-s6tnmr7.c
 ```
 
-The patch introduced the S6TNMR7 DRM panel driver.
+The patch introduced the S6TNMR7 DRM panel driver and modified `drivers/gpu/drm/panel/Kconfig` and `drivers/gpu/drm/panel/Makefile` to integrate it into the kernel build.
 
 **Power sequencing**
 
@@ -427,7 +436,7 @@ For later panel revisions, the driver also reads the normal ELVSS value from `0x
 
 **Initial brightness**
 
-A fixed 60-nit initial setting avoids unverified voltage values.
+At startup, the driver selects the nominal 60-nit row from the vendor dimming table (`S6TNMR7_BRINGUP_NITS`).
 
 **Display control**
 
@@ -471,7 +480,7 @@ disp1-gate10
 disp1-gate11
 ```
 
-Also added clock-count handling, runtime PM changes and CRTC integration.
+Also added clock-count handling, runtime PM changes and CRTC integration, including `mic_ready` and `mic_dsi_ready` tracking.
 
 ### Patch 0006 Device-tree preparation
 
@@ -505,7 +514,7 @@ Initial provisional clock values:
 | DSI burst | 896 MHz |
 | Escape | 16 MHz |
 
-All values were revised during the integrated audit.
+Patch 0007 changed the DSI burst-clock request to 448 MHz; patch 0009 changed the assigned FIMD clock to 266 MHz. The 24 MHz reference and 16 MHz escape clock requests remained unchanged.
 
 ### Patch 0007 Integrated audit
 
@@ -521,7 +530,7 @@ M = 56
 S = 0
 ```
 
-At a 24 MHz reference, the calculated PLL output is 448 MHz. The earlier 896 MHz interpretation confused this frequency with the vendor comment's 896 Mbps data rate.
+With a 24 MHz reference, `24 MHz × 56 / (3 × 2^0)` gives a PLL output of 448 MHz. The vendor board comment gives a data rate of 896 Mbps. For the experimental MIC path, the driver sets P/M/S to 3/56/0 and accepts only a 24 MHz reference and a 448 MHz output request.
 
 The experimental configuration was corrected to:
 
@@ -531,9 +540,7 @@ The experimental configuration was corrected to:
 Additional changes:
 
 - Added vendor-derived D-PHY timing register values.
-- Added explicit panel-readiness tracking.
-- Added MIC-readiness tracking.
-- Added scanout-readiness tracking.
+- Extended the MIC/DSI readiness mechanisms introduced in patch 0005 with explicit panel-readiness and scanout-readiness tracking.
 - Added DSI checks to prevent display-on commands before video output is available.
 - Added strict native-mode validation.
 - Improved error propagation through the DSI host.
@@ -546,12 +553,12 @@ This patch implemented bounded PLL stabilization:
 
 - Set the Chagall PLL stability timer to the vendor-derived value of `20,000`.
 - Added bounded PLL stabilization polling.
-- Set the polling interval to approximately 1 ms.
+- Used `usleep_range(1000, 1100)` before each status-register read (microseconds).
 - Limited polling to 100 attempts.
 - Added a stabilization-failure diagnostic.
 - Disabled the PLL if lock was not achieved.
 
-This replaces an unbounded wait with a defined failure path.
+The existing generic path already used `timeout = 3000`. Patch 0008 adds the separate Chagall polling loop and leaves the generic path in place.
 
 ### Patch 0009 Chagall bring-up
 
@@ -564,11 +571,11 @@ Changes:
 - Enabled the MIC, FIMD and DSI nodes in the device tree.
 - Set the FIMD clock to 266 MHz.
 - Set the panel mode clock to 266 MHz.
-- Applied the corrected 448 MHz software PLL request.
+- Retained the corrected 448 MHz software PLL request from patch 0007.
 - Added validation of the expected FIMD clock.
 - Added diagnostic messages throughout the display pipeline.
 
-Stage diagnostics:
+Messages added by the patch:
 
 ```text
 Chagall PLL locked
@@ -578,28 +585,37 @@ Chagall MIC configured
 Chagall display-on command completed
 ```
 
-This instrumentation made each major stage independently observable during bring-up.
-
 ### Patch 0010 MIC modeset ordering
 
 **File:** `t800-0010-mic-modeset-order.patch`
 
-**Critical r3 correction**
+**r3 modeset and property-presence changes**
 
-Corrected the modeset ordering that prevented display output in the preceding build.
+Modified files:
 
-The Exynos5 DRM fork enabled the CRTC before bridge preparation completed, an invalid order for the Chagall path.
+```text
+drivers/gpu/drm/bridge/samsung-dsim.c
+drivers/gpu/drm/exynos/exynos_drm_fb.c
+```
 
-The required Chagall sequence is:
+The existing commit path enabled the CRTC before the Chagall bridge had finished preparing. The new `exynos_drm_commit_tail()` selects the Chagall sequence when `mic_required`, `new_crtc_state->active` and `drm_atomic_crtc_needs_modeset(new_crtc_state)` are all true.
 
-1. MIC preparation.
-2. DSI preparation.
-3. Panel preparation.
-4. CRTC enable.
-5. Bridge enable.
-6. Plane commit.
+DRM helper calls in execution order:
 
-The patch introduced a custom `exynos_drm_commit_tail()` implementation using exported DRM atomic-helper stages to enforce this ordering for Chagall MIC modesets. The ordinary runtime-PM commit path remains in place for other modesets.
+```c
+drm_atomic_helper_commit_modeset_disables(dev, state);
+drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
+drm_atomic_helper_commit_crtc_enable(dev, state);
+drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
+drm_atomic_helper_commit_writebacks(dev, state);
+drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+drm_atomic_helper_fake_vblank(state);
+drm_atomic_helper_commit_hw_done(state);
+drm_atomic_helper_wait_for_vblanks(dev, state);
+drm_atomic_helper_cleanup_planes(dev, state);
+```
+
+The ordinary `drm_atomic_helper_commit_tail_rpm(state)` path remains in place when no qualifying MIC modeset is present. The alternate sequence invokes bridge preparation before CRTC enable, allowing the MIC, DSIM and panel preparation callbacks to run first.
 
 The patch also replaced:
 
@@ -613,11 +629,11 @@ with:
 of_property_present(node, "samsung,mic");
 ```
 
-`samsung,mic` is a phandle; test for property presence rather than a boolean value.
+The DSI node supplies a phandle (`samsung,mic = <&mic>`). The FIMD node uses a boolean property (`samsung,mic;`). The updated DSI code checks for property presence. The r3 hardware test exercised this change and the new commit sequence together.
 
 ## 06 Build and hardware validation
 
-**25/11/26**
+**2026-11-25**
 
 ### Build r1
 
@@ -653,13 +669,22 @@ tar --ignore-zeros -tzf "$apk" |
     grep -E 'panel-s6tnmr7|chagall-wifi|vmlinuz'
 ```
 
-Inspection confirmed that the package contained the Chagall DTB and kernel image.
+The r1 APK contained the Chagall DTB and kernel image. It included patches 0001–0007, with the display nodes still disabled.
 
 ### Build r2 Hardware identification and partial display initialization
 
-Build r2 booted `6.18.63` over USB gadget networking and progressed through MIC configuration, PLL lock, DSI transport setup and panel communication.
+The r2 build used patches 0001–0009.
 
-Captured kernel output:
+```text
+>>> linux-postmarketos-exynos5*: Create linux-postmarketos-exynos5-6.18.63-r2.apk
+>>> linux-postmarketos-exynos5: Build complete, elapsed time 0h 23m 51s
+```
+
+On the build host, the r2 build finished at 00:37:33 and the SD installation at 01:00:00. An existing `boot.img` symlink blocked the first export. The export finished at 01:05:50.
+
+The tablet booted kernel `6.18.63` and was reachable over USB gadget networking. Its kernel diagnostics showed MIC configuration, PLL lock, DSI transport setup and panel communication.
+
+Selected r2 kernel diagnostics (reformatted):
 
 ```text
 Chagall MIC configured
@@ -679,7 +704,7 @@ MTP calibrated
 60 nits
 ```
 
-Panel identification and MTP calibration reads succeeded; initial brightness was 60 nits.
+The driver read the panel ID and MTP calibration data. The printed brightness is the driver’s nominal setting.
 
 No console appeared. Failure:
 
@@ -697,35 +722,107 @@ CONNECTOR commit wait timed out
 PLANE commit wait timed out
 ```
 
-These timeouts led to patch 0010: panel identification succeeded, but the display pipeline activation order was incorrect.
+These timeouts prompted the modeset-order change in patch 0010.
 
 ### Build r3 First native Linux console
 
-After the MIC modeset-order correction:
+The r3 build reused the `build-0.9` workspace. At 01:37:24, the first checksum attempt stopped on a duplicate patch entry (pmbootstrap log line 17778).
 
-- r3 compiled successfully.
-- The initial SD deployment encountered a `/dev/sdb2` bind-mount problem.
-- The staged root filesystem was checked to confirm the r3 kernel.
-- The boot image was flashed.
-- The tablet booted successfully.
+```text
+>>> ERROR: linux-postmarketos-exynos5: duplicate found in $source: t800-0010-mic-modeset-order.patch
+```
 
-Observed console prompt:
+The checksum retry finished at 01:38:25. The ARMv7 build started at 01:38:35 with `--arch=armv7 --lax --force`. The source archive, configuration and ten patches passed their checksum checks. The build applied patches 0001–0010 (lines 17983–18058).
+
+Patch 0010 and package build output:
+
+```text
+>>> linux-postmarketos-exynos5: t800-0010-mic-modeset-order.patch
+patching file drivers/gpu/drm/bridge/samsung-dsim.c
+patching file drivers/gpu/drm/exynos/exynos_drm_fb.c
+```
+
+```text
+>>> linux-postmarketos-exynos5*: Create linux-postmarketos-exynos5-6.18.63-r3.apk
+>>> linux-postmarketos-exynos5: Build complete, elapsed time 0h 1m 49s
+```
+
+pmbootstrap printed `DONE!` at 01:40:32. The package build took 1m 49s in the existing workspace. The full command took 1m 57s.
+
+Kernel package:
+
+```text
+linux-postmarketos-exynos5-6.18.63-r3.apk
+```
+
+Package size: 23,262,101 bytes. SHA-256 of the packaged APK, recomputed after the build:
+
+```text
+c275bad0f007f00b3e5ab3c77df60fe5c5533bb51ae904c277912d0779390dff
+```
+
+The resolved configuration in `kernel/config` contains:
+
+```text
+CONFIG_DRM_EXYNOS_FIMD=y
+CONFIG_DRM_EXYNOS_DSI=y
+CONFIG_DRM_EXYNOS_MIC=y
+CONFIG_DRM_PANEL_SAMSUNG_S6TNMR7=m
+```
+
+**Deployment record**
+
+Host log times are local to the build machine on 2026-11-25.
+
+| Time | Event |
+|---|---|
+| 01:46:37 | SD-card update invoked with `install --disk=/dev/sdb --rsync` |
+| 01:46:52 | Staged rootfs upgraded from r2 to r3 |
+| 01:47:13 | Partition bind mount failed: `/dev/sdb2` did not exist; exit code 32 |
+| 01:48:14 | Chroot shutdown completed |
+| 01:48:36 | Queried the kernel package in the staged root filesystem (output sent to the terminal) |
+| 01:50:05 | SD-card update retried |
+| 01:51:05 | Root filesystem rsync invoked |
+| 01:51:51 | Installation reported `DONE!` |
+| 01:56:58 | Final export invoked |
+| 01:57:10 | Boot artifact export reported `DONE!` |
+
+Staged root filesystem upgrade (line 33861):
+
+```text
+(1/2) Upgrading linux-postmarketos-exynos5 (6.18.63-r2 -> 6.18.63-r3)
+```
+
+The later terminal query also showed r3 in the staged root filesystem.
+
+Selected boot-deploy messages from lines 34823–34839:
+
+```text
+==> kernel: appending device-tree exynos5420-chagall-wifi
+==> initramfs: creating boot.img
+==> initramfs: appending 'SEANDROIDENFORCE' to boot.img
+==> Installing: /boot/initramfs
+==> Installing: /boot/initramfs-extra
+==> Installing: /boot/exynos5420-chagall-wifi.dtb
+==> Installing: /boot/boot.img
+==> Not flashing boot in chroot
+```
+
+After flashing the boot image, the tablet booted to a native Linux console on its built-in Samsung AMOLED panel.
 
 ```text
 T800 login:
 ```
 
-A native Linux console appeared on the physical Samsung AMOLED, confirming end-to-end display operation under the tested configuration.
-
 ## 07 Storage, USB, and Wi-Fi status
 
 ### Storage and USB
 
-The microSD installation is the established deployment strategy. Internal eMMC is detected but is not used as the root filesystem. USB gadget networking remains the development and remote-access channel.
+The tablet boots from internal eMMC and uses microSD for its root filesystem. Development and remote shell access use USB gadget networking.
 
 ### Wi-Fi
 
-**5/12/26**
+**2026-12-05**
 
 The kernel module inventory includes the Broadcom wireless stack:
 
@@ -735,10 +832,12 @@ brcmutil
 cfg80211
 ```
 
-Module presence alone does not confirm association or connectivity.
-
 ```text
 wlan0    DOWN    NO-CARRIER
 ```
 
-The userspace wireless backend is `wpa_supplicant`. The current blocker is wireless credential/configuration setup. The available evidence does not establish a kernel or wireless-hardware failure.
+Wi-Fi credential setup in `wpa_supplicant` is pending.
+
+## 08 Test coverage
+
+Hardware testing covered native console output on one SM-T800. Open display tests include physical DSI lane rate, refresh rate, luminance, calibration accuracy, brightness levels, automatic brightness and long-term panel stability. Touchscreen operation, suspend/resume, compatibility with other devices and security qualification are also open. Build checks to date cover the package and source checksums. Independent clean rebuild and binary-to-source comparison remain open.

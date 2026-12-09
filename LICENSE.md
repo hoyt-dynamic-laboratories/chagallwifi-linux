@@ -1,4 +1,30 @@
-Copyright (C) 2026 Hoyt Dynamic Laboratories
+# T800 licensing
+
+The Linux kernel and the kernel distributed in the `linux-postmarketos-exynos5`
+APK are licensed under GPL-2.0-only. Hoyt Dynamic Laboratories licenses its
+original kernel modifications under GPL-2.0-only. Copyright (C) 2026 Hoyt
+Dynamic Laboratories applies only to its original contributions.
+
+Individual source files retain their upstream copyright and license notices.
+See [Samsung source attribution](NOTICES-SAMSUNG.md) for the display driver
+and calibration data.
+
+## Packaging
+
+| Recovered recipe | Package | Declared package license |
+| --- | --- | --- |
+| `source/APKBUILD` | `linux-postmarketos-exynos5` | GPL-2.0-only |
+| `source/device/APKBUILD` | `device-samsung-chagallwifi` | MIT |
+
+The declarations above describe the packages built by the recipes. See the
+[MIT terms](LICENSE-MIT.md) for the device package.
+
+The recovered pmaports repository contains a root GPLv3 license. See the
+[GPLv3 text](LICENSE-PMAPORTS.md). The text supplied here is a standard copy of GPLv3. The recorded pmaports
+revision is `de1349cd985fbf47d7fc293ea0f2017a5ec78494`. The precise file-level licensing of the
+inherited packaging recipes remains unverified.
+
+## GNU General Public License version 2
 
                     GNU GENERAL PUBLIC LICENSE
                        Version 2, June 1991

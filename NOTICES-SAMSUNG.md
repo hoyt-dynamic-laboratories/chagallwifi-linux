@@ -1,6 +1,6 @@
 # Samsung Source Attribution
 
-This project incorporates and adapts portions of Samsung Electronics' original Exynos5420 downstream display implementation for the Samsung S6TNMR7 AMOLED panel used in the Galaxy Tab S 10.5 (SM-T800).
+This project incorporates and adapts portions of Samsung Electronics' original Exynos5420 downstream display implementation for the Samsung S6TNMR7 AMOLED panel used in the Galaxy Tab S (10.5) SM-T800.
 
 The following source components are acknowledged.
 
@@ -57,5 +57,3 @@ The adapted implementation provides Linux DRM/DSI integration, panel identificat
 Samsung Electronics' original hardware-specific implementation and calibration data provided the reference material necessary to develop native Linux display support for the S6TNMR7 panel.
 
 Original copyright notices and applicable license identifiers are retained in the corresponding source files.
-
-This attribution applies to the identified Samsung-derived components. It does not imply Samsung endorsement of this project or claim Samsung authorship of independently developed Linux DRM, Exynos5420 integration, or device-tree modifications.
